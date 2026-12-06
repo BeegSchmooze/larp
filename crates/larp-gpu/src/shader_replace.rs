@@ -345,6 +345,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
+    if let Some(why) = nothing_usable(files.len(), &names(dir)) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
     Ok(files)
 }
 
@@ -388,6 +391,49 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             file.od = Some(Box::new(od));
         }
     }
+}
+
+/// The file names in `dir` (none if it cannot be read).
+fn names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Why a folder that gave no usable replacement deserves a warning: every
+/// program then runs as translated, and the ray tracing programs among them
+/// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
+/// console's own structures, which nothing builds under host ray tracing, so
+/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
+/// naming the HLSL sources (`shaders\replace`) in place of the compiled
+/// folder the build writes (`target\shader-replace`). `None` when something
+/// is usable.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|n| n.ends_with(".hlsl")).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+             name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
+             package). Without them ray traced shadows and reflections are missing"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
+         reflections are missing (LARP_SHADER_REPLACE=0 is the way to run without them on purpose)"
+            .to_owned()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+    assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
+    assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+    assert_eq!(nothing_usable(85, &sources), None);
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
