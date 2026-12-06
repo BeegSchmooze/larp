@@ -269,6 +269,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // The names as this pass saw them, for the warning below (no second listing).
+    let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -345,7 +347,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
-    if let Some(why) = nothing_usable(files.len(), &names(dir)) {
+    if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
     Ok(files)
@@ -393,11 +395,14 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
     }
 }
 
-/// The file names in `dir` (none if it cannot be read).
-fn names(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-        .unwrap_or_default()
+/// The file names of `paths` (those that are not valid Unicode left out).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+/// Whether `name` is an HLSL source, by its extension in any case.
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
 }
 
 /// Why a folder that gave no usable replacement deserves a warning: every
@@ -412,7 +417,7 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
     if usable > 0 {
         return None;
     }
-    let sources = names.iter().filter(|n| n.ends_with(".hlsl")).count();
+    let sources = names.iter().filter(|n| is_hlsl(n)).count();
     Some(if sources > 0 {
         format!(
             "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
@@ -434,6 +439,25 @@ fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
     assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
     assert_eq!(nothing_usable(85, &sources), None);
+    // Any case of the extension.
+    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
+    let dir = std::env::temp_dir().join(format!("larp-shader-replace-sources-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+        std::fs::write(dir.join(name), b"// source, not a container").unwrap();
+    }
+    let files = read(&dir).expect("a readable folder");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let warning = nothing_usable(files.len(), &file_names(&paths));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
