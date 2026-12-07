@@ -282,10 +282,19 @@ fn saved_size(width: u32, height: u32, full: bool) -> (u32, u32, usize) {
 /// [`full_size`]). The rows are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h, step) = saved_size(width, height, full_size());
-    // Filter byte 0 per row, then RGB of every `step`th pixel of every `step`th row.
+/// The PNG scanlines of a read-back picture `width`x`height` whose rows
+/// start every `pitch` bytes in `rows` (4 bytes a pixel, BGRA or RGBA): a
+/// filter byte 0 per row, then the RGB of every `step`th pixel of every
+/// `step`th row ([`saved_size`]). The saved size and the scanlines.
+fn png_rows(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+    full: bool,
+) -> (u32, u32, Vec<u8>) {
+    let (w, h, step) = saved_size(width, height, full);
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
@@ -299,6 +308,12 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
+    (w, h, raw)
+}
+
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let (w, h, raw) = png_rows(width, height, pitch, bgra, rows, full_size());
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -1625,7 +1640,48 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::saved_size;
+    use super::{png_rows, saved_size};
+
+    /// A picture `width`x`height` read back with `pitch`-byte rows (the
+    /// padding 0xee): pixel (x, y) is B = 10y + x, G = 100 + 10y + x,
+    /// R = 200 + 10y + x, A = 255.
+    fn picture(width: usize, height: usize, pitch: usize) -> Vec<u8> {
+        let mut rows = vec![0xee; pitch * height];
+        for y in 0..height {
+            for x in 0..width {
+                let v = (10 * y + x) as u8;
+                rows[y * pitch + x * 4..][..4].copy_from_slice(&[v, 100 + v, 200 + v, 255]);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn full_size_saves_every_source_pixel_in_place() {
+        // Non-square, rows padded past the pixels: no resampling, no flip,
+        // no row cut short, and the padding never read as a pixel.
+        let (w, h, raw) = png_rows(3, 2, 16, true, &picture(3, 2, 16), true);
+        assert_eq!((w, h), (3, 2));
+        #[rustfmt::skip]
+        assert_eq!(raw, [
+            0, 200, 100, 0, 201, 101, 1, 202, 102, 2,
+            0, 210, 110, 10, 211, 111, 11, 212, 112, 12,
+        ]);
+        // RGBA rows are taken as they are.
+        let (_, _, raw) = png_rows(3, 2, 16, false, &picture(3, 2, 16), true);
+        assert_eq!(&raw[..4], &[0, 0, 100, 200]);
+    }
+
+    #[test]
+    fn half_size_saves_the_even_pixels_of_the_even_rows() {
+        let (w, h, raw) = png_rows(4, 4, 20, true, &picture(4, 4, 20), false);
+        assert_eq!((w, h), (2, 2));
+        #[rustfmt::skip]
+        assert_eq!(raw, [
+            0, 200, 100, 0, 202, 102, 2,
+            0, 220, 120, 20, 222, 122, 22,
+        ]);
+    }
 
     #[test]
     fn half_size_keeps_every_other_row_and_full_size_every_row() {
