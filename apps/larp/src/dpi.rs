@@ -45,22 +45,82 @@ pub fn declare() {
 
 #[cfg(test)]
 mod tests {
+    //! A process's awareness is set once and for good, and the test
+    //! harness runs every test of this program in one process, so each
+    //! case is run in a process of its own: this test program again,
+    //! running only [`probe`].
+
+    use std::process::Command;
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetThreadDpiAwarenessContext() -> isize;
-        fn AreDpiAwarenessContextsEqual(first: isize, second: isize) -> i32;
+        fn GetAwarenessFromDpiAwarenessContext(context: isize) -> i32;
+    }
+
+    /// Set in the child process only.
+    const PROBE: &str = "LARP_DPI_TEST_PROBE";
+    /// `DPI_AWARENESS_UNAWARE`.
+    const UNAWARE: i32 = 0;
+    /// `DPI_AWARENESS_PER_MONITOR_AWARE`.
+    const PER_MONITOR: i32 = 2;
+
+    /// In the child: declares, then says the awareness a new thread has
+    /// (one that sets no context of its own has the process's). Elsewhere
+    /// it does nothing.
+    #[test]
+    fn probe() {
+        if std::env::var_os(PROBE).is_none() {
+            return;
+        }
+        super::declare();
+        let awareness = std::thread::spawn(|| {
+            // SAFETY: inspects the current thread's context only.
+            unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) }
+        })
+        .join()
+        .unwrap();
+        println!("awareness={awareness};");
+    }
+
+    /// The awareness [`probe`] reports in a new process, with
+    /// `LARP_DPI_SCALED` given as `scaled` (or not at all).
+    fn awareness_in_a_new_process(scaled: Option<&str>) -> i32 {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "dpi::tests::probe",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, "1")
+            .env_remove("LARP_DPI_SCALED");
+        if let Some(scaled) = scaled {
+            command.env("LARP_DPI_SCALED", scaled);
+        }
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "the probe failed: {said}");
+        said.split("awareness=")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("the probe ran but said nothing: {said}"))
     }
 
     #[test]
     fn a_new_thread_after_declaring_is_per_monitor_aware() {
-        super::declare();
-        // A thread that sets no context of its own has the process's.
-        let aware = std::thread::spawn(|| {
-            // SAFETY: inspects the current thread's context only.
-            unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), super::PER_MONITOR_V2) != 0 }
-        })
-        .join()
-        .unwrap();
-        assert!(aware);
+        assert_eq!(awareness_in_a_new_process(None), PER_MONITOR);
+    }
+
+    #[test]
+    fn under_larp_dpi_scaled_the_process_stays_unaware() {
+        assert_eq!(awareness_in_a_new_process(Some("1")), UNAWARE);
+    }
+
+    #[test]
+    fn larp_dpi_scaled_off_still_declares() {
+        assert_eq!(awareness_in_a_new_process(Some("0")), PER_MONITOR);
     }
 }
