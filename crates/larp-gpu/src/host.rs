@@ -15001,9 +15001,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            let no_tearing = larp_core::switch::on("LARP_NO_TEARING");
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
