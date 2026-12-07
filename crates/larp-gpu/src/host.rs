@@ -531,27 +531,38 @@ mod oversized_generation_tests {
     use super::{oversized_generation_warning, pixels_scaled_away};
 
     #[test]
-    fn an_output_larger_than_the_monitor_names_the_share_scaled_away() {
-        // #2445: 4K frames on a 1440p screen, 56% of each frame scaled away.
+    fn an_output_larger_than_its_window_names_the_share_scaled_away() {
+        // #2445: 4K frames in a 1440p window (a 1440p monitor's whole
+        // screen, or a 1440p window on a 4K monitor): 56% scaled away.
         let away = pixels_scaled_away((3840, 2160), (2560, 1440)).unwrap();
         assert!((away - 5.0 / 9.0).abs() < 1e-9, "{away}");
         let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
         assert!(
             said.starts_with(
-                "frame generation is making 3840x2160 frames for a 2560x1440 monitor: 56%"
+                "frame generation is making 3840x2160 frames shown in a 2560x1440 window: 56%"
             ),
             "{said}"
         );
         assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
-        // 4K on a 1080p screen: three quarters.
+        // 4K in a 1080p window: three quarters.
         assert!((pixels_scaled_away((3840, 2160), (1920, 1080)).unwrap() - 0.75).abs() < 1e-9);
-        // Wider than an ultrawide is tall: scaled by the narrower fit.
-        assert!(pixels_scaled_away((5120, 1440), (3440, 1440)).is_some());
     }
 
     #[test]
-    fn an_output_that_fits_or_an_unknown_size_says_nothing() {
+    fn a_stretched_window_loses_only_the_direction_scaled_down() {
+        // 4K stretched across a 5120x1440 ultrawide client: wider (nothing
+        // lost across), a third of the rows lost.
+        let away = pixels_scaled_away((3840, 2160), (5120, 1440)).unwrap();
+        assert!((away - 1.0 / 3.0).abs() < 1e-9, "{away}");
+        // A 5120x1440 output in a 3440x1440 window: a third of the columns.
+        let away = pixels_scaled_away((5120, 1440), (3440, 1440)).unwrap();
+        assert!((away - (1.0 - 3440.0 / 5120.0)).abs() < 1e-9, "{away}");
+    }
+
+    #[test]
+    fn an_output_that_fits_its_window_or_an_unknown_size_says_nothing() {
         assert_eq!(pixels_scaled_away((2560, 1440), (2560, 1440)), None);
+        // A 1440p output in a 4K window is scaled up: nothing is lost.
         assert_eq!(pixels_scaled_away((2560, 1440), (3840, 2160)), None);
         assert_eq!(pixels_scaled_away((3840, 2160), (0, 0)), None);
         assert_eq!(
@@ -13479,53 +13490,96 @@ fn buffers() -> u32 {
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The swap chain's size and the size of the monitor its window opened on
-/// (its own pixels), packed as `w << 48 | h << 32 | mw << 16 | mh`; 0 before
-/// the swap chain or with the monitor unknown.
-static OUTPUT_ON_MONITOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The swap chain's window (its `HWND`), 0 before the swap chain is made.
+static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// The share of an `output`-sized picture's pixels that showing it on a
-/// `monitor`-sized screen scales away, if the output is larger than the
-/// monitor in either direction: what frame generation made for nothing.
-fn pixels_scaled_away(output: (u32, u32), monitor: (u32, u32)) -> Option<f64> {
+/// The swap chain's size now, `w << 32 | h`: set where it is made and at
+/// every resize.
+static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The share of an `output`-sized picture's pixels that are never seen when
+/// it is shown in a `client`-sized window, if it is scaled down there in
+/// either direction: what frame generation made for nothing. The swap chain
+/// stretches its picture to the window's client area (`DXGI_SCALING_STRETCH`,
+/// the default), so each direction is scaled by itself: a 3840x2160 output in
+/// a 5120x1440 window loses a third of its rows and none of its columns.
+fn pixels_scaled_away(output: (u32, u32), client: (u32, u32)) -> Option<f64> {
     let (ow, oh) = output;
-    let (mw, mh) = monitor;
-    if ow == 0 || oh == 0 || mw == 0 || mh == 0 || (ow <= mw && oh <= mh) {
+    let (cw, ch) = client;
+    if ow == 0 || oh == 0 || cw == 0 || ch == 0 || (ow <= cw && oh <= ch) {
         return None;
     }
-    // What the screen can show of it, at the output's aspect.
-    let fit = (f64::from(mw) / f64::from(ow)).min(f64::from(mh) / f64::from(oh));
-    Some(1.0 - fit * fit)
+    let kept = |c: u32, o: u32| (f64::from(c) / f64::from(o)).min(1.0);
+    Some(1.0 - kept(cw, ow) * kept(ch, oh))
 }
 
-/// The warning for frame generation making `output`-sized frames for a
-/// `monitor`-sized screen, if it does (#2445).
-fn oversized_generation_warning(output: (u32, u32), monitor: (u32, u32)) -> Option<String> {
-    let away = pixels_scaled_away(output, monitor)?;
+/// The warning for frame generation making `output`-sized frames shown in a
+/// `client`-sized window, if they are scaled down there (#2445).
+fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
+    let away = pixels_scaled_away(output, client)?;
     Some(format!(
-        "frame generation is making {}x{} frames for a {}x{} monitor: {:.0}% of every generated frame's pixels \
+        "frame generation is making {}x{} frames shown in a {}x{} window: {:.0}% of every generated frame's pixels \
          are scaled away, and generating them can lower the frame rate instead of raising it. Set the output to \
-         the monitor's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+         the window's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
         output.0,
         output.1,
-        monitor.0,
-        monitor.1,
+        client.0,
+        client.1,
         away * 100.0,
-        monitor.0,
-        monitor.1
+        client.0,
+        client.1
     ))
 }
 
+/// The client area of window `hwnd` in its own pixels (as the swap chain's
+/// are, whatever DPI awareness the process declared), if it can be read.
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let mut rect = RECT::default();
+    // SAFETY: plain queries; the window may be gone, which only fails them.
+    let read = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        read
+    };
+    read.then(|| {
+        (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        )
+    })
+}
+
 /// Called when frame generation made a frame: once a run, warns if the
-/// swap chain is larger than its monitor ([`oversized_generation_warning`]).
+/// swap chain is larger than the window it is shown in
+/// ([`oversized_generation_warning`]), the window read every 256th frame
+/// (it may be resized, or made the whole screen, while frames are made).
 pub(crate) fn frames_generated() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let packed = OUTPUT_ON_MONITOR.load(Ordering::Relaxed);
-    if packed == 0 || SAID.load(Ordering::Relaxed) {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.load(Ordering::Relaxed) || !CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
         return;
     }
-    let part = |shift: u32| (packed >> shift & 0xFFFF) as u32;
-    if let Some(warning) = oversized_generation_warning((part(48), part(32)), (part(16), part(0)))
+    let (hwnd, size) = (
+        PRESENT_WINDOW.load(Ordering::Relaxed),
+        OUTPUT_SIZE.load(Ordering::Relaxed),
+    );
+    if hwnd == 0 || size == 0 {
+        return;
+    }
+    let output = ((size >> 32) as u32, size as u32);
+    if let Some(warning) =
+        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client))
         && !SAID.swap(true, Ordering::Relaxed)
     {
         tracing::warn!("{warning}");
@@ -14710,6 +14764,10 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    OUTPUT_SIZE.store(
+                        u64::from(width) << 32 | u64::from(height),
+                        Ordering::Relaxed,
+                    );
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -14923,18 +14981,21 @@ impl Host {
                             ""
                         }
                     );
-                    let pack = |v: u32| u64::from(v.min(0xFFFF));
-                    OUTPUT_ON_MONITOR.store(
-                        pack(width) << 48 | pack(height) << 32 | pack(mw) << 16 | pack(mh),
-                        Ordering::Relaxed,
-                    );
                     width > mw || height > mh
                 } else {
                     false
                 }
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+            OUTPUT_SIZE.store(
+                u64::from(width) << 32 | u64::from(height),
+                Ordering::Relaxed,
+            );
+            TEARING.store(
+                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
+                Ordering::Relaxed,
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
