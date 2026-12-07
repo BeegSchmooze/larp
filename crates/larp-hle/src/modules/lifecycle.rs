@@ -100,6 +100,9 @@ mod paint_tests {
         /// Answers it without painting, but something invalidates another
         /// area of the window meanwhile.
         IgnoresWhileInvalidated,
+        /// Answers it without painting while another thread invalidates
+        /// part of the very area the paint was for.
+        IgnoresWhileOverlapInvalidated,
     }
 
     thread_local! {
@@ -111,6 +114,14 @@ mod paint_tests {
         top: 40,
         right: 50,
         bottom: 50,
+    };
+
+    /// Inside the area the overlap test's paint is for.
+    const INSIDE: RECT = RECT {
+        left: 2,
+        top: 2,
+        right: 6,
+        bottom: 6,
     };
 
     extern "system" fn title_proc(
@@ -130,6 +141,15 @@ mod paint_tests {
                     }
                     Title::IgnoresWhileInvalidated => {
                         InvalidateRect(hwnd, &ELSEWHERE, 0);
+                    }
+                    Title::IgnoresWhileOverlapInvalidated => {
+                        let window = hwnd as usize;
+                        std::thread::spawn(move || {
+                            // SAFETY: the window outlives this join.
+                            InvalidateRect(window as HWND, &INSIDE, 0);
+                        })
+                        .join()
+                        .unwrap();
                     }
                 }
             }
@@ -233,6 +253,26 @@ mod paint_tests {
             wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
             // The area invalidated while the title ran is still pending.
             assert_eq!(pending(hwnd), Some((40, 40, 50, 50)));
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn a_request_overlapping_the_declined_area_while_the_title_runs_stays_pending() {
+        let hwnd = window(Title::IgnoresWhileOverlapInvalidated);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            let declined = RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            };
+            InvalidateRect(hwnd, &declined, 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            // Another thread asked for part of the same area while the title
+            // ran: that request is still pending, the rest was validated.
+            assert_eq!(pending(hwnd), Some((2, 2, 6, 6)));
             wm::DestroyWindow(hwnd);
         }
     }
@@ -547,9 +587,13 @@ pub extern "system" fn DefWindowProcW(
 /// again every time the queue is empty, and a title thread that drains its
 /// messages until none are left never stops (#2155). If the title neither
 /// painted nor passed the message on, the region that was pending when it
-/// got the message, the one it declined, is validated, as the default
-/// procedure would have done. Whatever was invalidated while it ran stays
-/// pending, and a paint passed on is left as the system did it.
+/// got the message is the paint it declined. That region is validated before
+/// the title's procedure runs, as `BeginPaint` does at a paint's start, so
+/// whatever is invalidated while it runs (by it, another thread or the
+/// system) goes into a fresh update region and stays pending, even where it
+/// overlaps the one validated. A paint passed on to the default procedure
+/// finds that region validated already; its `BeginPaint` has nothing left to
+/// do, and the end state is the one it would have left.
 ///
 /// # Safety
 /// `hwnd` is a window of this thread and `title` its procedure.
@@ -561,11 +605,14 @@ unsafe fn paint(hwnd: HWND, title: wm::WNDPROC, wparam: WPARAM, lparam: LPARAM) 
     unsafe {
         let declined = CreateRectRgn(0, 0, 0, 0);
         let pending = !declined.is_null() && GetUpdateRgn(hwnd, declined, 0) > NULLREGION as i32;
+        if pending {
+            start_paint(hwnd, declined);
+        }
         let outer = PAINT_PASSED_ON.replace(false);
         let result = wm::CallWindowProcW(title, hwnd, wm::WM_PAINT, wparam, lparam);
         let passed_on = PAINT_PASSED_ON.replace(outer);
         if pending && !passed_on {
-            finish_paint(hwnd, declined);
+            said_declined();
         }
         if !declined.is_null() {
             DeleteObject(declined);
@@ -574,13 +621,17 @@ unsafe fn paint(hwnd: HWND, title: wm::WNDPROC, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
-/// Validates `declined`, the part of `hwnd`'s update region a `WM_PAINT`
-/// the title neither painted nor passed on was for ([`paint`]).
-fn finish_paint(hwnd: HWND, declined: windows_sys::Win32::Graphics::Gdi::HRGN) {
+/// Validates `region`, `hwnd`'s update region as a `WM_PAINT` for it is
+/// handed to the title ([`paint`]).
+fn start_paint(hwnd: HWND, region: windows_sys::Win32::Graphics::Gdi::HRGN) {
     use windows_sys::Win32::Graphics::Gdi::ValidateRgn;
-    static SAID: AtomicBool = AtomicBool::new(false);
     // SAFETY: a window of this thread and a region of ours.
-    unsafe { ValidateRgn(hwnd, declined) };
+    unsafe { ValidateRgn(hwnd, region) };
+}
+
+/// Says, once a run, that the title declined a paint ([`paint`]).
+fn said_declined() {
+    static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             "window: the title left a paint pending; validated it as the system's default procedure would"
