@@ -527,6 +527,41 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 }
 
 #[cfg(test)]
+mod oversized_generation_tests {
+    use super::{oversized_generation_warning, pixels_scaled_away};
+
+    #[test]
+    fn an_output_larger_than_the_monitor_names_the_share_scaled_away() {
+        // #2445: 4K frames on a 1440p screen, 56% of each frame scaled away.
+        let away = pixels_scaled_away((3840, 2160), (2560, 1440)).unwrap();
+        assert!((away - 5.0 / 9.0).abs() < 1e-9, "{away}");
+        let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
+        assert!(
+            said.starts_with(
+                "frame generation is making 3840x2160 frames for a 2560x1440 monitor: 56%"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
+        // 4K on a 1080p screen: three quarters.
+        assert!((pixels_scaled_away((3840, 2160), (1920, 1080)).unwrap() - 0.75).abs() < 1e-9);
+        // Wider than an ultrawide is tall: scaled by the narrower fit.
+        assert!(pixels_scaled_away((5120, 1440), (3440, 1440)).is_some());
+    }
+
+    #[test]
+    fn an_output_that_fits_or_an_unknown_size_says_nothing() {
+        assert_eq!(pixels_scaled_away((2560, 1440), (2560, 1440)), None);
+        assert_eq!(pixels_scaled_away((2560, 1440), (3840, 2160)), None);
+        assert_eq!(pixels_scaled_away((3840, 2160), (0, 0)), None);
+        assert_eq!(
+            oversized_generation_warning((1920, 1080), (2560, 1440)),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
 mod copy_runs_tests {
     use super::*;
 
@@ -13444,6 +13479,59 @@ fn buffers() -> u32 {
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The swap chain's size and the size of the monitor its window opened on
+/// (its own pixels), packed as `w << 48 | h << 32 | mw << 16 | mh`; 0 before
+/// the swap chain or with the monitor unknown.
+static OUTPUT_ON_MONITOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The share of an `output`-sized picture's pixels that showing it on a
+/// `monitor`-sized screen scales away, if the output is larger than the
+/// monitor in either direction: what frame generation made for nothing.
+fn pixels_scaled_away(output: (u32, u32), monitor: (u32, u32)) -> Option<f64> {
+    let (ow, oh) = output;
+    let (mw, mh) = monitor;
+    if ow == 0 || oh == 0 || mw == 0 || mh == 0 || (ow <= mw && oh <= mh) {
+        return None;
+    }
+    // What the screen can show of it, at the output's aspect.
+    let fit = (f64::from(mw) / f64::from(ow)).min(f64::from(mh) / f64::from(oh));
+    Some(1.0 - fit * fit)
+}
+
+/// The warning for frame generation making `output`-sized frames for a
+/// `monitor`-sized screen, if it does (#2445).
+fn oversized_generation_warning(output: (u32, u32), monitor: (u32, u32)) -> Option<String> {
+    let away = pixels_scaled_away(output, monitor)?;
+    Some(format!(
+        "frame generation is making {}x{} frames for a {}x{} monitor: {:.0}% of every generated frame's pixels \
+         are scaled away, and generating them can lower the frame rate instead of raising it. Set the output to \
+         the monitor's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+        output.0,
+        output.1,
+        monitor.0,
+        monitor.1,
+        away * 100.0,
+        monitor.0,
+        monitor.1
+    ))
+}
+
+/// Called when frame generation made a frame: once a run, warns if the
+/// swap chain is larger than its monitor ([`oversized_generation_warning`]).
+pub(crate) fn frames_generated() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let packed = OUTPUT_ON_MONITOR.load(Ordering::Relaxed);
+    if packed == 0 || SAID.load(Ordering::Relaxed) {
+        return;
+    }
+    let part = |shift: u32| (packed >> shift & 0xFFFF) as u32;
+    if let Some(warning) = oversized_generation_warning((part(48), part(32)), (part(16), part(0)))
+        && !SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("{warning}");
+    }
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
@@ -14827,6 +14915,19 @@ impl Host {
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    tracing::info!(
+                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
+                        if width > mw || height > mh {
+                            " (larger than the monitor: scaled down to show)"
+                        } else {
+                            ""
+                        }
+                    );
+                    let pack = |v: u32| u64::from(v.min(0xFFFF));
+                    OUTPUT_ON_MONITOR.store(
+                        pack(width) << 48 | pack(height) << 32 | pack(mw) << 16 | pack(mh),
+                        Ordering::Relaxed,
+                    );
                     width > mw || height > mh
                 } else {
                     false
