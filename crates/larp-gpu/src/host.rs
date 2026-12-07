@@ -528,43 +528,56 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod oversized_generation_tests {
-    use super::{oversized_generation_warning, pixels_scaled_away};
+    use super::{downscaled, oversized_generation_warning};
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
 
     #[test]
-    fn an_output_larger_than_its_window_names_the_share_scaled_away() {
+    fn an_output_larger_than_its_window_names_the_downscale() {
         // #2445: 4K frames in a 1440p window (a 1440p monitor's whole
-        // screen, or a 1440p window on a 4K monitor): 56% scaled away.
-        let away = pixels_scaled_away((3840, 2160), (2560, 1440)).unwrap();
-        assert!((away - 5.0 / 9.0).abs() < 1e-9, "{away}");
+        // screen, or a 1440p window on a 4K monitor): two thirds each way,
+        // 56% more pixels made than shown.
+        let (kw, kh, surplus) = downscaled((3840, 2160), (2560, 1440)).unwrap();
+        assert!(close(kw, 2.0 / 3.0) && close(kh, 2.0 / 3.0) && close(surplus, 5.0 / 9.0));
         let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
         assert!(
             said.starts_with(
-                "frame generation is making 3840x2160 frames shown in a 2560x1440 window: 56%"
+                "frame generation is making 3840x2160 frames shown in a 2560x1440 window, which scales them down (to 67% of their width and 67% of their height): 56% of each generated frame's pixels"
             ),
             "{said}"
         );
         assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
         // 4K in a 1080p window: three quarters.
-        assert!((pixels_scaled_away((3840, 2160), (1920, 1080)).unwrap() - 0.75).abs() < 1e-9);
+        assert!(close(
+            downscaled((3840, 2160), (1920, 1080)).unwrap().2,
+            0.75
+        ));
     }
 
     #[test]
-    fn a_stretched_window_loses_only_the_direction_scaled_down() {
-        // 4K stretched across a 5120x1440 ultrawide client: wider (nothing
-        // lost across), a third of the rows lost.
-        let away = pixels_scaled_away((3840, 2160), (5120, 1440)).unwrap();
-        assert!((away - 1.0 / 3.0).abs() < 1e-9, "{away}");
-        // A 5120x1440 output in a 3440x1440 window: a third of the columns.
-        let away = pixels_scaled_away((5120, 1440), (3440, 1440)).unwrap();
-        assert!((away - (1.0 - 3440.0 / 5120.0)).abs() < 1e-9, "{away}");
+    fn a_stretched_window_scales_down_only_one_axis() {
+        // 4K stretched across a 5120x1440 ultrawide client: scaled up across
+        // (all its columns' samples shown), two thirds down.
+        let (kw, kh, surplus) = downscaled((3840, 2160), (5120, 1440)).unwrap();
+        assert!(close(kw, 1.0) && close(kh, 2.0 / 3.0) && close(surplus, 1.0 / 3.0));
+        let said = oversized_generation_warning((3840, 2160), (5120, 1440)).unwrap();
+        assert!(
+            said.contains("(to 100% of their width and 67% of their height): 33%"),
+            "{said}"
+        );
+        // A 5120x1440 output in a 3440x1440 window: across only.
+        let (kw, kh, _) = downscaled((5120, 1440), (3440, 1440)).unwrap();
+        assert!(close(kw, 3440.0 / 5120.0) && close(kh, 1.0));
     }
 
     #[test]
     fn an_output_that_fits_its_window_or_an_unknown_size_says_nothing() {
-        assert_eq!(pixels_scaled_away((2560, 1440), (2560, 1440)), None);
-        // A 1440p output in a 4K window is scaled up: nothing is lost.
-        assert_eq!(pixels_scaled_away((2560, 1440), (3840, 2160)), None);
-        assert_eq!(pixels_scaled_away((3840, 2160), (0, 0)), None);
+        assert_eq!(downscaled((2560, 1440), (2560, 1440)), None);
+        // A 1440p output in a 4K window is scaled up: nothing to say.
+        assert_eq!(downscaled((2560, 1440), (3840, 2160)), None);
+        assert_eq!(downscaled((3840, 2160), (0, 0)), None);
         assert_eq!(
             oversized_generation_warning((1920, 1080), (2560, 1440)),
             None
@@ -13497,35 +13510,39 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The share of an `output`-sized picture's pixels that are never seen when
-/// it is shown in a `client`-sized window, if it is scaled down there in
-/// either direction: what frame generation made for nothing. The swap chain
-/// stretches its picture to the window's client area (`DXGI_SCALING_STRETCH`,
-/// the default), so each direction is scaled by itself: a 3840x2160 output in
-/// a 5120x1440 window loses a third of its rows and none of its columns.
-fn pixels_scaled_away(output: (u32, u32), client: (u32, u32)) -> Option<f64> {
+/// How an `output`-sized picture is shown in a `client`-sized window, if it
+/// is scaled down there along either axis: the scale of each axis (at most
+/// 1, what is kept of its samples) and the share of the picture's pixels
+/// beyond what the window shows, 1 - kept width x kept height. The swap
+/// chain resamples its whole picture into the client area
+/// (`DXGI_SCALING_STRETCH`, the default), each axis by itself: nothing is cut
+/// off, but along an axis it scales down, fewer samples are shown than were
+/// made. A 3840x2160 picture in a 5120x1440 window is scaled up across and
+/// to two thirds down: a third more pixels made than shown.
+fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)> {
     let (ow, oh) = output;
     let (cw, ch) = client;
     if ow == 0 || oh == 0 || cw == 0 || ch == 0 || (ow <= cw && oh <= ch) {
         return None;
     }
     let kept = |c: u32, o: u32| (f64::from(c) / f64::from(o)).min(1.0);
-    Some(1.0 - kept(cw, ow) * kept(ch, oh))
+    let (kw, kh) = (kept(cw, ow), kept(ch, oh));
+    Some((kw, kh, 1.0 - kw * kh))
 }
 
 /// The warning for frame generation making `output`-sized frames shown in a
-/// `client`-sized window, if they are scaled down there (#2445).
+/// `client`-sized window, if it scales them down (#2445).
 fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
-    let away = pixels_scaled_away(output, client)?;
+    let (kw, kh, surplus) = downscaled(output, client)?;
     Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window: {:.0}% of every generated frame's pixels \
-         are scaled away, and generating them can lower the frame rate instead of raising it. Set the output to \
-         the window's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LARP_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
         output.0,
         output.1,
         client.0,
         client.1,
-        away * 100.0,
+        kw * 100.0,
+        kh * 100.0,
+        surplus * 100.0,
         client.0,
         client.1
     ))
