@@ -247,6 +247,17 @@ fn classes_not_run(signalled: &mut std::collections::VecDeque<(u64, u8)>, reache
     signalled.iter().take_while(|&&(v, _)| v <= value).fold(0, |b, &(_, bits)| b | bits)
 }
 
+/// The copy queue's fence was signalled `value` for copies that carried
+/// `bits`: kept in `signalled`, the oldest dropped past
+/// [`COPY_SIGNALLED_MOST`] so a queue that signals and is never waited
+/// for keeps no more than that.
+fn copy_signalled(signalled: &mut std::collections::VecDeque<(u64, u8)>, value: u64, bits: u8) {
+    while signalled.len() >= COPY_SIGNALLED_MOST {
+        signalled.pop_front();
+    }
+    signalled.push_back((value, bits));
+}
+
 /// With `LARP_CARD_TIMES`: copies of the classes `local` counts
 /// ([`COPY_COUNTS`] layout) were sent to the copy queue.
 fn copy_pending(local: &[u64; 2 * COPY_CLASSES]) {
@@ -579,6 +590,18 @@ mod copy_wait_classes_tests {
             (1..=COPY_SIGNALLED_MOST as u64 + 10).map(|v| (v, 1)).collect();
         classes_not_run(&mut s, 0, 0);
         assert_eq!(s.len(), COPY_SIGNALLED_MOST);
+    }
+
+    #[test]
+    fn signals_never_waited_for_stay_bounded() {
+        let mut s = std::collections::VecDeque::new();
+        for v in 1..=3 * COPY_SIGNALLED_MOST as u64 {
+            copy_signalled(&mut s, v, 1);
+        }
+        assert_eq!(s.len(), COPY_SIGNALLED_MOST);
+        // The newest are the ones kept.
+        assert_eq!(s.back().map(|&(v, _)| v), Some(3 * COPY_SIGNALLED_MOST as u64));
+        assert_eq!(s.front().map(|&(v, _)| v), Some(2 * COPY_SIGNALLED_MOST as u64 + 1));
     }
 
     #[test]
@@ -7469,7 +7492,7 @@ impl Host {
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
             if crate::cardzones::times() {
                 let bits = COPY_PENDING.swap(0, Ordering::Relaxed);
-                COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, bits));
+                copy_signalled(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), value, bits);
             }
         }
         let value = self.copy_sent.load(Ordering::Acquire);
