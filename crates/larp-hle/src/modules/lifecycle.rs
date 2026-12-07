@@ -107,6 +107,8 @@ mod paint_tests {
 
     thread_local! {
         static TITLE: std::cell::Cell<Title> = const { std::cell::Cell::new(Title::Ignores) };
+        /// The WM_PAINTs the test procedure was handed.
+        static PAINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     const ELSEWHERE: RECT = RECT {
@@ -131,6 +133,7 @@ mod paint_tests {
         lparam: LPARAM,
     ) -> LRESULT {
         if message == wm::WM_PAINT {
+            PAINTS.set(PAINTS.get() + 1);
             // SAFETY: our test window, on this thread.
             unsafe {
                 match TITLE.get() {
@@ -273,6 +276,56 @@ mod paint_tests {
             // Another thread asked for part of the same area while the title
             // ran: that request is still pending, the rest was validated.
             assert_eq!(pending(hwnd), Some((2, 2, 6, 6)));
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Delivers what this thread's queue holds for `hwnd`, as a message
+    /// loop does (the system makes a WM_PAINT when nothing else is queued
+    /// and the window has an update region); stops after `most` messages, so
+    /// a paint that never ends shows as `most` paints instead of a hang.
+    /// The WM_PAINTs the title was handed.
+    fn pump(hwnd: HWND, most: u32) -> u32 {
+        PAINTS.set(0);
+        // SAFETY: our window's messages, on this thread.
+        unsafe {
+            let mut message: wm::MSG = std::mem::zeroed();
+            for _ in 0..most {
+                if wm::PeekMessageW(&mut message, hwnd, 0, 0, wm::PM_REMOVE) == 0 {
+                    break;
+                }
+                wm::DispatchMessageW(&message);
+            }
+        }
+        PAINTS.get()
+    }
+
+    #[test]
+    fn the_system_s_paints_after_a_resize_a_restore_and_a_request_reach_a_declining_title_once_each() {
+        let hwnd = window(Title::Ignores);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            // On a monitor, which a window off every monitor never is
+            // invalidated for, but unseen: layered at alpha 0, and clicks
+            // pass through it.
+            let ex = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, ex | (wm::WS_EX_LAYERED | wm::WS_EX_TRANSPARENT) as isize);
+            wm::SetLayeredWindowAttributes(hwnd, 0, 0, wm::LWA_ALPHA);
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 64, 64, wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            pump(hwnd, 100);
+            // Larger: the system invalidates the new area.
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 128, 128, wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            assert_eq!(pump(hwnd, 100), 1, "after the resize");
+            assert_eq!(pending(hwnd), None);
+            // Hidden then shown again, as a restore does: the whole window.
+            wm::ShowWindow(hwnd, wm::SW_HIDE);
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            assert_eq!(pump(hwnd, 100), 1, "after the restore");
+            assert_eq!(pending(hwnd), None);
+            // A later request is delivered again, not lost.
+            InvalidateRect(hwnd, &INSIDE, 0);
+            assert_eq!(pump(hwnd, 100), 1, "after a new request");
+            assert_eq!(pending(hwnd), None);
             wm::DestroyWindow(hwnd);
         }
     }
