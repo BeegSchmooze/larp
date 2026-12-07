@@ -2145,10 +2145,12 @@ fn create() -> windows::core::Result<Host> {
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
+        // made or loaded) is left as it is by default: while those threads ran, the
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // `LARP_BACKGROUND_PROCESSING` sets it otherwise, to measure that (#1930).
+        background_processing(&device);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -2296,6 +2298,70 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
+}
+
+/// `LARP_BACKGROUND_PROCESSING`: what the D3D12 runtime and the driver may
+/// do in the background with the shaders of the pipelines made (#1930),
+/// by `ID3D12Device6::SetBackgroundProcessingMode`. Unset or `allowed`: the
+/// runtime's default, left alone. `no-profiling`: no profiling by the
+/// system (`DISABLE_PROFILING_BY_SYSTEM`); `off`: no background work at all
+/// (`DISABLE_BACKGROUND_WORK`). What the driver already compiled is kept
+/// (`KEEP_ALL`). Said either way, with the runtime's answer: the call may
+/// be refused (an older runtime, or one that allows it only in Windows'
+/// developer mode), and then the default stands.
+fn background_processing(device: &ID3D12Device) {
+    let Ok(value) = std::env::var("LARP_BACKGROUND_PROCESSING") else {
+        return;
+    };
+    let Some((mode, name)) = background_mode(&value) else {
+        tracing::warn!(value, "LARP_BACKGROUND_PROCESSING: not one of allowed, no-profiling, off; left as it is");
+        return;
+    };
+    if mode == D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED {
+        return;
+    }
+    let set = device.cast::<ID3D12Device6>().and_then(|d6| {
+        // SAFETY: a live device; no event, no answer wanted.
+        unsafe { d6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
+    });
+    match set {
+        Ok(()) => tracing::info!(mode = name, "host device: the runtime's background shader work set"),
+        Err(e) => tracing::warn!(
+            mode = name,
+            error = %e,
+            "host device: the runtime refused the background shader work's mode (developer mode may be needed); \
+             its default stands"
+        ),
+    }
+}
+
+/// [`background_processing`]'s values: the mode and its name.
+fn background_mode(value: &str) -> Option<(D3D12_BACKGROUND_PROCESSING_MODE, &'static str)> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "allowed" | "default" => Some((D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, "allowed")),
+        "no-profiling" | "noprofiling" => {
+            Some((D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM, "no-profiling"))
+        }
+        "off" | "0" | "disabled" => Some((D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, "off")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod background_processing_tests {
+    use super::*;
+
+    #[test]
+    fn the_values_name_their_modes_and_others_are_refused() {
+        assert_eq!(background_mode("off").map(|m| m.0), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
+        assert_eq!(background_mode(" OFF ").map(|m| m.1), Some("off"));
+        assert_eq!(
+            background_mode("no-profiling").map(|m| m.0),
+            Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM)
+        );
+        assert_eq!(background_mode("allowed").map(|m| m.0), Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED));
+        assert!(background_mode("maybe").is_none());
+    }
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
