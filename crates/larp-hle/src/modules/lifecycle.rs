@@ -657,7 +657,7 @@ unsafe fn paint(hwnd: HWND, title: wm::WNDPROC, wparam: WPARAM, lparam: LPARAM) 
     // SAFETY: as the caller says.
     unsafe {
         let declined = CreateRectRgn(0, 0, 0, 0);
-        let pending = !declined.is_null() && GetUpdateRgn(hwnd, declined, 0) > NULLREGION as i32;
+        let pending = !declined.is_null() && GetUpdateRgn(hwnd, declined, 0) > NULLREGION;
         if pending {
             start_paint(hwnd, declined);
         }
