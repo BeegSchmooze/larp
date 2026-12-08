@@ -2481,8 +2481,18 @@ pub(crate) fn host() -> Option<&'static Host> {
             Some(host)
         }
         Err(e) => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!("{}", no_device_refusal(&e.to_string(), on_wine()));
+            let text = match setup_failed() {
+                Some(step) => setup_refusal(step, &e.to_string(), e.code().0),
+                None => no_device_refusal(&e.to_string(), on_wine()),
+            };
+            // The log is the process' stderr, so this one line reaches both;
+            // with GPU logging filtered out (`LARP_LOG`) it is written there
+            // directly, since the run ends on it.
+            if tracing::enabled!(tracing::Level::ERROR) {
+                tracing::error!("{text}");
+            } else {
+                eprintln!("{text}");
+            }
             // A test binary on a box without a usable card keeps going with no
             // host (the tests that need one skip); a run would only crash
             // later, far from the cause (#3533).
@@ -2511,6 +2521,43 @@ fn no_device_refusal(error: &str, wine: bool) -> String {
             ""
         }
     )
+}
+
+/// The step of `create` after the device was made that failed, if one did:
+/// its queues, fences and event are no adapter's missing feature.
+static SETUP_FAILED: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn setup_failed() -> Option<&'static str> {
+    *SETUP_FAILED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `result` of setup step `what` of `create`, remembered if it failed.
+fn step<T>(what: &'static str, result: windows::core::Result<T>) -> windows::core::Result<T> {
+    if result.is_err() {
+        *SETUP_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+    }
+    result
+}
+
+/// The text a run stopped for a setup step that failed after the device was
+/// made (`step`).
+fn setup_refusal(what: &str, error: &str, code: i32) -> String {
+    format!(
+        "host device: the D3D12 device was made, but {what} failed ({error}, HRESULT {code:#010x}), so larp \
+         stops here. This is no missing GPU feature: update the GPU driver and close other programs using the \
+         GPU heavily; if it keeps happening, attach play.log to an issue."
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_setup_failure_names_its_step_and_code_and_is_no_missing_feature() {
+    let text = setup_refusal("creating the copy fence", "Not enough memory resources", 0x8007000E_u32 as i32);
+    assert!(text.starts_with("host device: the D3D12 device was made, but creating the copy fence failed"));
+    assert!(text.contains("HRESULT 0x8007000e"), "{text}");
+    assert!(text.contains("no missing GPU feature"));
+    assert!(!text.contains("D3D12Core.dll"));
+    assert_eq!(step("x", Ok::<u8, windows::core::Error>(1)).ok(), Some(1));
 }
 
 #[cfg(test)]
@@ -3166,24 +3213,34 @@ fn create() -> windows::core::Result<Host> {
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
             Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
+            None => step(
+                "creating the direct queue",
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                }),
+            )?,
         };
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
-            ..Default::default()
-        })?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
-        let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
+        let compute: ID3D12CommandQueue = step(
+            "creating the compute queue",
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: crate::queues::COMPUTE_TYPE,
+                ..Default::default()
+            }),
+        )?;
+        let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let compute_fence: ID3D12Fence =
+            step("creating the compute fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let copy_queue: ID3D12CommandQueue = step(
+            "creating the copy queue",
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            }),
+        )?;
+        let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let tiles_fence: ID3D12Fence = step("creating the tiles fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
