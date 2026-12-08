@@ -490,7 +490,8 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod frame_interval_tests {
     use super::{
-        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, title_interval_us,
+        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, stamp_until_settled,
+        title_interval_us,
     };
 
     #[test]
@@ -514,10 +515,10 @@ mod frame_interval_tests {
         let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
         let block = block.as_mut_ptr().cast::<u8>();
         // A ring of 4 records of 8 u32, the interval third in each; frame 6
-        // begun (record 2), frame 5 in flight (record 1).
+        // begun (record 2), frame 5 in flight (record 1), 7 next.
         let mut global = 33_333u32;
         let mut ring = [[33_333u32; 8]; 4];
-        let mut ids = [6u64, 5u64];
+        let mut ids = [6u64, 5u64, 7u64];
         let at = IntervalPlaces {
             global: &raw mut global as usize,
             ring: ring.as_mut_ptr() as usize,
@@ -525,6 +526,7 @@ mod frame_interval_tests {
             record_size: 32,
             interval_in_record: 8,
             ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+            next_id: &raw mut ids[2] as usize,
         };
         // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`.
         unsafe {
@@ -538,17 +540,80 @@ mod frame_interval_tests {
         assert_eq!(ring[0][2], 33_333);
         assert_eq!(ring[3][2], 33_333);
         assert_eq!(ring[2][1], 33_333);
-        // No frames (all ones): only the global; the records stay.
+        // Frame 7 bumped the next id but has not published itself as
+        // begun (the title's begin does that last), and frame 4 is still in
+        // flight: 4 to 7 all take the new cap, records 0 to 3.
+        // SAFETY: as above.
+        unsafe {
+            (at.ids[1] as *mut u64).write(4);
+            (at.next_id as *mut u64).write(8);
+            put(block, target, 40.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 25_000);
+        assert!(ring.iter().all(|r| r[2] == 25_000));
+        // Never more than the ring holds: frame 1 in flight with 9 next
+        // stamps only 5 to 8 (all four records, each once).
+        // SAFETY: as above.
+        unsafe {
+            (at.ids[1] as *mut u64).write(1);
+            (at.next_id as *mut u64).write(9);
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert!(ring.iter().all(|r| r[2] == 16_666));
+        // No frames yet (all ones, next 0): only the global; the records stay.
         // SAFETY: as above.
         unsafe {
             for id in at.ids {
                 (id as *mut u64).write(u64::MAX);
             }
+            (at.next_id as *mut u64).write(0);
             put(block, target, 30.0);
             frame_interval_ahead(block, target, &at);
         }
         assert_eq!(global, 33_333);
         assert_eq!(ring[2][2], 16_666);
+    }
+
+    #[test]
+    fn a_frame_stamped_with_the_old_interval_during_the_looks_is_put_right() {
+        // Frame 2 begun, 3 next. The title's begin, on another thread, read
+        // the global before it was written and stamps frame 3 with the old
+        // interval during the first look's settle, after bumping the next id;
+        // during the second it stamps frame 2's record with it again.
+        let mut ring = [[33_333u32; 8]; 4];
+        let mut ids = [2u64, 2u64, 3u64];
+        let at = IntervalPlaces {
+            global: 0,
+            ring: ring.as_mut_ptr() as usize,
+            ring_len: 4,
+            record_size: 32,
+            interval_in_record: 8,
+            ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+            next_id: &raw mut ids[2] as usize,
+        };
+        let mut settles = 0;
+        // SAFETY: memory laid out as `at`; the closure writes it as the
+        // title's begin would.
+        unsafe {
+            stamp_until_settled(&at, 16_666, || {
+                settles += 1;
+                match settles {
+                    1 => {
+                        (at.next_id as *mut u64).write_volatile(4);
+                        (at.record_interval(3).unwrap() as *mut u32).write_volatile(33_333);
+                    }
+                    2 => (at.record_interval(2).unwrap() as *mut u32).write_volatile(33_333),
+                    _ => {}
+                }
+            });
+        }
+        assert_eq!(ring[2][2], 16_666, "frame 2 put right");
+        assert_eq!(ring[3][2], 16_666, "frame 3 put right");
+        // The first look stamps frame 2; the next two each rewrite a stale
+        // stamp; two clean looks settle.
+        assert_eq!(settles, 5);
     }
 }
 
@@ -852,6 +917,7 @@ pub fn frame_interval_at(base: usize, f: &FrameInterval) {
         record_size: f.record_size,
         interval_in_record: f.interval_in_record,
         ids: [base + f.begun_id, base + f.shown_id],
+        next_id: base + f.next_id,
     });
 }
 
@@ -864,6 +930,7 @@ struct IntervalPlaces {
     record_size: usize,
     interval_in_record: usize,
     ids: [usize; 2],
+    next_id: usize,
 }
 
 impl IntervalPlaces {
@@ -876,7 +943,49 @@ impl IntervalPlaces {
         let slot = (id % self.ring_len as u64) as usize;
         Some(self.ring + slot * self.record_size + self.interval_in_record)
     }
+
+    /// Stamps `want` into the record of every frame begun before `next` (the
+    /// title's next frame id) that can still be in flight: from the oldest of
+    /// the frame begun last and the frame in flight, up to `next - 1`, which
+    /// may be a frame whose begin has not published its id yet, and never
+    /// more than the ring holds. Whether every one held `want` already.
+    ///
+    /// # Safety
+    /// `self` must be the places of the running title (or of memory laid out
+    /// as them).
+    unsafe fn stamp_in_flight(&self, next: u64, want: u32) -> bool {
+        if next == 0 || next == u64::MAX {
+            return true;
+        }
+        let newest = next - 1;
+        // SAFETY: the title's frame ids (u64), by contract.
+        let oldest = self
+            .ids
+            .iter()
+            .map(|&at| unsafe { (at as *const u64).read_volatile() })
+            .filter(|&id| id <= newest)
+            .fold(newest, u64::min)
+            .max(next.saturating_sub(self.ring_len as u64));
+        let mut held = true;
+        for id in oldest..=newest {
+            let Some(p) = self.record_interval(id) else { continue };
+            let p = p as *mut u32;
+            // SAFETY: an aligned u32 in the title's ring, by contract.
+            unsafe {
+                if p.read_volatile() != want {
+                    p.write_volatile(want);
+                    held = false;
+                }
+            }
+        }
+        held
+    }
 }
+
+/// How long [`frame_interval_ahead`] lets the title's frame begin run between
+/// its looks, and how many looks it takes at most.
+const SETTLE: std::time::Duration = std::time::Duration::from_micros(20);
+const LOOKS: u32 = 32;
 
 /// The frame interval in microseconds the title's settings apply makes of a
 /// frame-rate cap: the cap at most 1000 and 0 read as 1000, 1000000 divided
@@ -887,12 +996,27 @@ fn title_interval_us(cap: u32) -> u32 {
 }
 
 /// Before the title applies `block`: the interval made from the block's
-/// frame-rate cap put in the title's global and in the records of the frame
-/// begun last and the frame in flight. At the apply the present side asks
-/// the device once for the interval of the frame in flight, whose record was
-/// stamped with the global when it began, before the apply; so without this
-/// a cap changed while the title runs reached the device only with the next
-/// change (#3556). Frames begun after the apply are stamped by the title.
+/// frame-rate cap put in the title's global and in the records of the frames
+/// that can be in flight. At the apply the present side asks the device once
+/// for the interval of the frame in flight, whose record was stamped with the
+/// global when it began, before the apply; so without this a cap changed
+/// while the title runs reached the device only with the next change (#3556).
+///
+/// The apply of a change made in F10 runs on another thread than the title's
+/// frame begin (+0x1df4dc0), which takes no lock: it reads the global, bumps
+/// the next frame id, stamps the record, and only then publishes the id as
+/// begun. So the global is written first (every frame whose begin reads it
+/// after that is stamped by the title), then each record from the oldest
+/// frame in flight up to the next id less one, and the writes are checked
+/// again after [`SETTLE`] until two looks in a row find the next id unchanged
+/// and every record holding the interval: a begin that read the global just
+/// before the write, and stamped the old interval after it, is put right at
+/// the next look. The present side reads the record only after the title's
+/// apply raises its flag, which is after this returns. All writes are aligned
+/// u32s in the title's own global and ring, so a look that still loses (a
+/// begin preempted for all the looks inside its few instructions) leaves the
+/// title as it was without this: the cap reaches the device with the next
+/// change.
 ///
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, and
@@ -903,19 +1027,43 @@ unsafe fn frame_interval_ahead(block: *const u8, cap_target: Target, at: &Interv
         return;
     };
     let want = title_interval_us(cap as u32);
-    // SAFETY: the title's u32 global and frame ids (u64), written by the
-    // title's own apply and frame begin; the records are in the title's ring.
+    // SAFETY: the title's u32 global and next frame id (u64); the records
+    // are in the title's ring. By the caller's contract.
     unsafe {
-        let mut places = vec![at.global];
-        for id_at in at.ids {
-            let id = (id_at as *const u64).read_volatile();
-            places.extend(at.record_interval(id));
+        let global = at.global as *mut u32;
+        if global.read_volatile() != want {
+            global.write_volatile(want);
         }
-        for p in places {
-            let p = p as *mut u32;
-            if p.read_volatile() != want {
-                p.write_volatile(want);
+        stamp_until_settled(at, want, || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < SETTLE {
+                std::hint::spin_loop();
             }
+        });
+    }
+}
+
+/// [`IntervalPlaces::stamp_in_flight`] until two looks in a row, with
+/// `settle` run after each, find the next frame id unchanged and every
+/// record holding `want`; [`LOOKS`] at most.
+///
+/// # Safety
+/// As [`IntervalPlaces::stamp_in_flight`].
+unsafe fn stamp_until_settled(at: &IntervalPlaces, want: u32, mut settle: impl FnMut()) {
+    let next_id = at.next_id as *const u64;
+    let mut settled = 0;
+    for _ in 0..LOOKS {
+        // SAFETY: by contract.
+        let (next, held) = unsafe {
+            let next = next_id.read_volatile();
+            (next, at.stamp_in_flight(next, want))
+        };
+        settle();
+        // SAFETY: by contract.
+        let same = unsafe { next_id.read_volatile() } == next;
+        settled = if held && same { settled + 1 } else { 0 };
+        if settled == 2 {
+            break;
         }
     }
 }

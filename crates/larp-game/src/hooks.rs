@@ -728,6 +728,10 @@ pub struct FrameInterval {
     /// begun last and of the frame in flight to the display.
     pub begun_id: usize,
     pub shown_id: usize,
+    /// Offset in the image of the id (u64) the next frame begun takes. The
+    /// begin bumps it before it stamps the record and publishes the begun
+    /// id after, on its own thread, without a lock.
+    pub next_id: usize,
 }
 
 /// The title's own globals for the world LOD scale and the distance made of
@@ -1864,6 +1868,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             interval_in_record: 0x18,
             begun_id: 0x6CE_E300,
             shown_id: 0x6CE_E308,
+            next_id: 0x75D_EDB8,
         },
     }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
