@@ -62,10 +62,12 @@ fn reverb_enabled() -> bool {
 }
 
 /// One block of a convolution stream: the reverb, or silence with
-/// `LARP_DSP_REVERB` off. The stream is the wet return only: the title's
-/// impulse responses have no direct tap (at most 0.04 of the input at t = 0,
-/// and half of them start 45-250 ms in), so its dry signal reaches the mix by
-/// another path. A copy of the input here would add it a second time.
+/// `LARP_DSP_REVERB` off. The stream is the reverb's return: the title's
+/// impulse responses have no unity direct tap (at most 0.04 of the input at
+/// t = 0, and half of them start 45-250 ms in), so its dry signal reaches the
+/// mix by another path, and a copy of the input here would add it a second
+/// time. Off mutes the whole return, its small onset included; the
+/// separately mixed dry path is unaffected.
 fn convolve(
     conv: &mut ConvolutionState,
     enabled: bool,
