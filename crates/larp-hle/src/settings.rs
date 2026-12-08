@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use larp_game::hooks::SettingsManager;
+use larp_game::hooks::{FrameInterval, SettingsManager};
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
@@ -171,6 +171,9 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Where the title keeps its frame interval and the frames that carry it
+/// (the table's; unset until `apps/larp` `hooks.rs` `settings` installed it).
+static FRAME_INTERVAL: std::sync::OnceLock<IntervalPlaces> = std::sync::OnceLock::new();
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
@@ -485,6 +488,71 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod frame_interval_tests {
+    use super::{
+        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, title_interval_us,
+    };
+
+    #[test]
+    fn the_interval_is_the_titles_own_for_every_cap() {
+        // As the title's apply makes it: 1000000 / cap in f32, cut.
+        assert_eq!(title_interval_us(30), 33_333);
+        assert_eq!(title_interval_us(40), 25_000);
+        assert_eq!(title_interval_us(60), 16_666);
+        // No cap and caps above 1000 are 1000 frames a second.
+        assert_eq!(title_interval_us(0), 1_000);
+        assert_eq!(title_interval_us(5_000), 1_000);
+    }
+
+    #[test]
+    fn the_global_and_the_frames_in_flight_hold_the_blocks_cap_before_the_apply() {
+        let target = SETTINGS
+            .iter()
+            .find(|d| d.key == "frame_rate")
+            .unwrap()
+            .target;
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // A ring of 4 records of 8 u32, the interval third in each; frame 6
+        // begun (record 2), frame 5 in flight (record 1).
+        let mut global = 33_333u32;
+        let mut ring = [[33_333u32; 8]; 4];
+        let mut ids = [6u64, 5u64];
+        let at = IntervalPlaces {
+            global: &raw mut global as usize,
+            ring: ring.as_mut_ptr() as usize,
+            ring_len: 4,
+            record_size: 32,
+            interval_in_record: 8,
+            ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+        };
+        // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`.
+        unsafe {
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 16_666);
+        assert_eq!(ring[2][2], 16_666);
+        assert_eq!(ring[1][2], 16_666);
+        // Other records and fields are left as they were.
+        assert_eq!(ring[0][2], 33_333);
+        assert_eq!(ring[3][2], 33_333);
+        assert_eq!(ring[2][1], 33_333);
+        // No frames (all ones): only the global; the records stay.
+        // SAFETY: as above.
+        unsafe {
+            for id in at.ids {
+                (id as *mut u64).write(u64::MAX);
+            }
+            put(block, target, 30.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 33_333);
+        assert_eq!(ring[2][2], 16_666);
+    }
+}
+
+#[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
 
@@ -772,6 +840,84 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
 /// scale's hold in it) runs every frame.
 pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its frame interval and the frames that carry it, in
+/// the image mapped at `base` (`larp_game::hooks::FrameInterval`).
+pub fn frame_interval_at(base: usize, f: &FrameInterval) {
+    let _ = FRAME_INTERVAL.set(IntervalPlaces {
+        global: base + f.global,
+        ring: base + f.ring,
+        ring_len: f.ring_len,
+        record_size: f.record_size,
+        interval_in_record: f.interval_in_record,
+        ids: [base + f.begun_id, base + f.shown_id],
+    });
+}
+
+/// [`FrameInterval`]'s places as addresses in the running image.
+#[derive(Debug, Clone, Copy)]
+struct IntervalPlaces {
+    global: usize,
+    ring: usize,
+    ring_len: usize,
+    record_size: usize,
+    interval_in_record: usize,
+    ids: [usize; 2],
+}
+
+impl IntervalPlaces {
+    /// Where the interval stamped into frame `id`'s record is; `None` for no
+    /// frame (all ones) or an empty ring.
+    fn record_interval(&self, id: u64) -> Option<usize> {
+        if id == u64::MAX || self.ring_len == 0 {
+            return None;
+        }
+        let slot = (id % self.ring_len as u64) as usize;
+        Some(self.ring + slot * self.record_size + self.interval_in_record)
+    }
+}
+
+/// The frame interval in microseconds the title's settings apply makes of a
+/// frame-rate cap: the cap at most 1000 and 0 read as 1000, 1000000 divided
+/// by it in f32 and cut to a whole number, as its code does.
+fn title_interval_us(cap: u32) -> u32 {
+    let cap = if cap == 0 { 1000 } else { cap.min(1000) };
+    (1_000_000.0f32 / cap as f32) as u32
+}
+
+/// Before the title applies `block`: the interval made from the block's
+/// frame-rate cap put in the title's global and in the records of the frame
+/// begun last and the frame in flight. At the apply the present side asks
+/// the device once for the interval of the frame in flight, whose record was
+/// stamped with the global when it began, before the apply; so without this
+/// a cap changed while the title runs reached the device only with the next
+/// change (#3556). Frames begun after the apply are stamped by the title.
+///
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, and
+/// `at` the places of the running title (or of memory laid out as them).
+unsafe fn frame_interval_ahead(block: *const u8, cap_target: Target, at: &IntervalPlaces) {
+    // SAFETY: the caller's block.
+    let Some(cap) = (unsafe { get(block, cap_target) }) else {
+        return;
+    };
+    let want = title_interval_us(cap as u32);
+    // SAFETY: the title's u32 global and frame ids (u64), written by the
+    // title's own apply and frame begin; the records are in the title's ring.
+    unsafe {
+        let mut places = vec![at.global];
+        for id_at in at.ids {
+            let id = (id_at as *const u64).read_volatile();
+            places.extend(at.record_interval(id));
+        }
+        for p in places {
+            let p = p as *mut u32;
+            if p.read_volatile() != want {
+                p.write_volatile(want);
+            }
+        }
+    }
 }
 
 /// Where the title keeps its world LOD scale, in the image
@@ -1077,6 +1223,11 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    let cap = s.opts.iter().find(|o| o.def.key == "frame_rate");
+    if let (Some(o), Some(at)) = (cap, FRAME_INTERVAL.get()) {
+        // SAFETY: the caller's block; the table's places in the running title.
+        unsafe { frame_interval_ahead(block, o.def.target, at) };
     }
     if first {
         println!(

@@ -2392,6 +2392,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
         }
     }
+    larp_hle::settings::frame_interval_at(base, &m.frame_interval);
     larp_hle::settings::hooked(m, live);
 }
 
