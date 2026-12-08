@@ -209,18 +209,15 @@ pub extern "system" fn CreateWindowExA(
 /// chain stretches).
 ///
 /// The process is per-monitor DPI aware (`apps/larp` `dpi`), so sizes are
-/// physical pixels. A title's size is first scaled by the system's scale,
-/// as Windows scaled the window of a DPI-unaware process, so a window that
-/// fits keeps the size on screen it had before; under `LARP_DPI_SCALED`
-/// the system's DPI reads 96 and nothing changes.
+/// physical pixels. A title's size is first scaled by the primary
+/// monitor's scale ([`primary_dpi`]: the monitor whose work area it is
+/// fitted to, where a new window opens), as Windows scaled the window of a
+/// DPI-unaware process there, so a window that fits keeps the size on
+/// screen it had before; under `LARP_DPI_SCALED` the DPI reads 96 and
+/// nothing changes.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetDpiForSystem() -> u32;
-    }
     let (width, height) = if parent.is_null() {
-        // SAFETY: no arguments.
-        scaled_for(unsafe { GetDpiForSystem() }, width, height)
+        scaled_for(primary_dpi(), width, height)
     } else {
         (width, height)
     };
@@ -248,6 +245,41 @@ fn scaled_for(dpi: u32, width: i32, height: i32) -> (i32, i32) {
     let scale =
         |side: i32| ((i64::from(side) * i64::from(dpi) + 48) / 96).min(i64::from(i32::MAX)) as i32;
     (scale(width), scale(height))
+}
+
+/// The primary monitor's effective DPI, as the process sees it (96 for a
+/// DPI-unaware one, so `LARP_DPI_SCALED` changes nothing), or the system's
+/// DPI if the monitor's cannot be read. The system's DPI is the one of
+/// the sign-in: a scale changed since then is the monitor's alone, and
+/// Windows scales an unaware window by the monitor's.
+fn primary_dpi() -> u32 {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForSystem() -> u32;
+        fn MonitorFromPoint(point: Point, flags: u32) -> *mut c_void;
+    }
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(monitor: *mut c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
+    }
+    /// `MONITOR_DEFAULTTOPRIMARY`: the monitor at (0, 0) is the primary one.
+    const PRIMARY: u32 = 1;
+    /// `MDT_EFFECTIVE_DPI`.
+    const EFFECTIVE: u32 = 0;
+    // SAFETY: plain queries; `x` and `y` receive the DPI.
+    unsafe {
+        let monitor = MonitorFromPoint(Point { x: 0, y: 0 }, PRIMARY);
+        let (mut x, mut y) = (0u32, 0u32);
+        if !monitor.is_null() && GetDpiForMonitor(monitor, EFFECTIVE, &mut x, &mut y) >= 0 && x != 0 {
+            return x;
+        }
+        GetDpiForSystem()
+    }
 }
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
