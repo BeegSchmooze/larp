@@ -406,6 +406,15 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     Ok(())
 }
 
+/// `data` as raw Deflate (zip method 8) when that is smaller, else `None`
+/// (the entry is stored as it is). Logs shrink about tenfold.
+fn deflated(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; zlib_rs::compress_bound(data.len())];
+    let config = zlib_rs::DeflateConfig { window_bits: -15, ..zlib_rs::DeflateConfig::new(6) };
+    let (packed, code) = zlib_rs::compress_slice(&mut out, data, config);
+    (code == zlib_rs::ReturnCode::Ok && packed.len() < data.len()).then(|| packed.to_vec())
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
     validate_zip_sizes(&sizes)?;
@@ -421,8 +430,15 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     for (name, data) in entries {
         let name_bytes = name.as_bytes();
         let crc = crc32(data);
-        // Checked above by validate_zip_sizes: both fit in u32.
+        // Checked above by validate_zip_sizes: both fit in u32 (a deflated
+        // entry is smaller than its data).
         let size = u32::try_from(data.len()).expect("entry size validated before writing");
+        let packed = deflated(data);
+        let (method, body) = match &packed {
+            Some(p) => (8u16, p.as_slice()),
+            None => (0u16, data.as_slice()),
+        };
+        let packed_size = u32::try_from(body.len()).expect("entry size validated before writing");
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
@@ -430,29 +446,29 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
         const UTF8_NAMES: u16 = 1 << 11;
         local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        local.extend_from_slice(&method.to_le_bytes()); // 0 = Store, 8 = Deflate
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
         local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&packed_size.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // extra len
         local.extend_from_slice(name_bytes);
 
         f.write_all(&local)?;
-        f.write_all(data)?;
+        f.write_all(body)?;
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        central.extend_from_slice(&method.to_le_bytes()); // 0 = Store, 8 = Deflate
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&packed_size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
@@ -464,7 +480,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(name_bytes);
 
         // Checked above: the running offset cannot exceed u32::MAX.
-        offset += u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
+        offset += u32::try_from(local.len() + body.len()).expect("entry size validated before writing");
     }
 
     let cd_offset = offset;
@@ -926,6 +942,41 @@ mod zip_path_tests {
             b"created by racing process"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A log is deflated (method 8) and reads back whole, with the sizes
+    /// and CRC the headers give; a short entry that would grow stays stored.
+    #[test]
+    fn a_log_is_deflated_and_reads_back_whole() {
+        let log: Vec<u8> =
+            (0..5000).flat_map(|i| format!("INFO larp_gpu::host: frame {i}\n").into_bytes()).collect();
+        let dir = std::env::temp_dir().join(format!("larp-zip-deflate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("t.zip");
+        let _ = std::fs::remove_file(&dest);
+        let entries = vec![("logs/play.log".to_owned(), log.clone()), ("a".to_owned(), b"ab".to_vec())];
+        write_zip(&dest, &entries).unwrap();
+        let zip = std::fs::read(&dest).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let u16_at = |at: usize| u16::from_le_bytes([zip[at], zip[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes(zip[at..at + 4].try_into().unwrap());
+        // First entry: Deflate, much smaller, inflates to the log.
+        assert_eq!(u16_at(8), 8);
+        let (packed, size) = (u32_at(18) as usize, u32_at(22) as usize);
+        assert_eq!(size, log.len());
+        assert!(packed * 5 < size, "{packed} of {size}");
+        let name_len = u16_at(26) as usize;
+        let body = &zip[30 + name_len..30 + name_len + packed];
+        let mut out = vec![0u8; size];
+        let (inflated, code) =
+            zlib_rs::decompress_slice(&mut out, body, zlib_rs::InflateConfig { window_bits: -15 });
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        assert_eq!(inflated, log.as_slice());
+        assert_eq!(u32_at(14), super::crc32(&log));
+        // Second entry: stored as it is.
+        let second = 30 + name_len + packed;
+        assert_eq!(u16_at(second + 8), 0);
+        assert_eq!(&zip[second + 31..second + 33], b"ab");
     }
 
     #[test]
