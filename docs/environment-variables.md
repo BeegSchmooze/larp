@@ -99,7 +99,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 ### Audio
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams then output silence: the reverb's wet return is gone and the dry sound is unchanged (it reaches the mix by its own path). Useful for comparing audio stutter, but changes the sound. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
