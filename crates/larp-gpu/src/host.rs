@@ -2485,14 +2485,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                 Some(step) => setup_refusal(step, &e.to_string(), e.code().0),
                 None => no_device_refusal(&e.to_string(), on_wine()),
             };
-            // The log is the process' stderr, so this one line reaches both;
-            // with GPU logging filtered out (`LARP_LOG`) it is written there
-            // directly, since the run ends on it.
-            if tracing::enabled!(tracing::Level::ERROR) {
-                tracing::error!("{text}");
-            } else {
-                eprintln!("{text}");
-            }
+            write_fatal(&text);
             // A test binary on a box without a usable card keeps going with no
             // host (the tests that need one skip); a run would only crash
             // later, far from the cause (#3533).
@@ -2704,11 +2697,7 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
+            write_fatal(&shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine()));
             // A test binary on such a box fails that test instead of leaving.
             if cfg!(test) {
                 panic!("host device missing required shader capabilities");
@@ -2922,14 +2911,38 @@ fn require_ray_queries(device: &ID3D12Device) {
              dropped; expect stalls or a crash in 3D scenes"
         ),
         RayQueries::Refused => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
+            write_fatal(&ray_queries_refusal(tier.unwrap_or(0), wine));
             // A test binary on such a box fails that test instead of leaving.
             if cfg!(test) {
                 panic!("host device below DXR tier 1.0");
             }
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
+    }
+}
+
+/// Where the one line a run stops on goes ([`write_fatal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FatalSink {
+    /// The log, which is the process' stderr: the line reaches both.
+    Log,
+    /// stderr directly: GPU logging is filtered out (`LARP_LOG`), and the
+    /// run would otherwise end without a word.
+    Stderr,
+}
+
+/// [`FatalSink`] for this place: the log when it takes errors from here.
+fn fatal_sink() -> FatalSink {
+    if tracing::enabled!(tracing::Level::ERROR) { FatalSink::Log } else { FatalSink::Stderr }
+}
+
+/// Writes `text`, the reason a run stops (no usable device, a missing shader
+/// capability, no DXR), once: to the log, or to stderr when the log filters
+/// it out (#3549's review: the refusals were silent with a narrow `LARP_LOG`).
+fn write_fatal(text: &str) {
+    match fatal_sink() {
+        FatalSink::Log => tracing::error!("{text}"),
+        FatalSink::Stderr => eprintln!("{text}"),
     }
 }
 
@@ -19394,5 +19407,40 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod fatal_tests {
+    use super::{FatalSink, fatal_sink};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata};
+
+    /// A subscriber that takes everything, as an unfiltered log does.
+    struct Everything;
+    impl tracing::Subscriber for Everything {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// With no subscriber taking errors (a `LARP_LOG` that filters out the
+    /// GPU's), the stop line goes to stderr; with one that does, to the log.
+    #[test]
+    fn a_stop_line_goes_to_stderr_when_the_log_filters_it_out() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            assert_eq!(fatal_sink(), FatalSink::Stderr);
+        });
+        tracing::subscriber::with_default(Everything, || {
+            assert_eq!(fatal_sink(), FatalSink::Log);
+        });
     }
 }
