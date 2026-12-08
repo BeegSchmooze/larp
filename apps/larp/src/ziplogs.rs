@@ -603,7 +603,10 @@ fn pick_logs(mut found: Vec<FoundLog>, keep: usize) -> (Vec<FoundLog>, Vec<Found
 
 /// `text` whole when it is at most `max` bytes, else its first `head` and
 /// last `tail` bytes, each cut at a line end, with one line between them
-/// saying how much was left out.
+/// saying how much was left out. Where a window holds no line end (a log of
+/// one huge line), that cut falls at a character boundary instead: the start
+/// and the end of the line are kept, never half a character, and the marker
+/// is still a line of its own.
 fn head_and_tail(text: String, max: usize, head: usize, tail: usize) -> String {
     if text.len() <= max {
         return text;
@@ -623,8 +626,9 @@ fn head_and_tail(text: String, max: usize, head: usize, tail: usize) -> String {
         text[start..].find('\n').map_or(start, |i| start + i + 1)
     };
     let cut = start - end;
+    let gap = if text[..end].ends_with('\n') || end == 0 { "" } else { "\n" };
     format!(
-        "{}[zip-logs: {:.1} MB cut from the middle of this log]\n{}",
+        "{}{gap}[zip-logs: {:.1} MB cut from the middle of this log]\n{}",
         &text[..end],
         cut as f64 / (1 << 20) as f64,
         &text[start..]
@@ -1070,10 +1074,21 @@ mod encoding_tests {
         let lines: Vec<&str> = cut.lines().collect();
         assert_eq!(lines[2], "line 0002");
         assert_eq!(&lines[4..], ["line 0997", "line 0998", "line 0999"]);
-        // Multi-byte characters at the cuts do not split.
+    }
+
+    /// A log of one huge line has no line end to cut at: the cuts fall at
+    /// character boundaries (never half of a multi-byte character), the start
+    /// and the end of the line are kept, and the marker is a line of its own.
+    #[test]
+    fn a_log_without_line_ends_is_cut_at_character_boundaries() {
         let wide: String = "é".repeat(100);
         let cut = super::head_and_tail(wide, 50, 21, 21);
-        assert!(cut.starts_with("éééééééééé[zip-logs"), "{cut}");
+        let lines: Vec<&str> = cut.lines().collect();
+        assert_eq!(lines.len(), 3, "{cut}");
+        // 21 bytes hold 10 whole two-byte characters at each end.
+        assert_eq!(lines[0], "é".repeat(10));
+        assert!(lines[1].starts_with("[zip-logs: ") && lines[1].ends_with("of this log]"));
+        assert_eq!(lines[2], "é".repeat(10));
     }
 
     #[test]
