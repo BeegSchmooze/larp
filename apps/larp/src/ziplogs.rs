@@ -554,7 +554,72 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
+/// How many logs besides `play.log` go into the zip: the newest. The
+/// launchers start a new dated log each run and never delete one, so
+/// taking them all made an archive too big to attach after a few sessions.
+const OTHER_LOGS: usize = 5;
+/// A log longer than this keeps only its start ([`LOG_HEAD`]: the version,
+/// the GPU and the settings) and its end ([`LOG_TAIL`]: what went wrong).
+const LOG_MAX: usize = 16 << 20;
+const LOG_HEAD: usize = 1 << 20;
+const LOG_TAIL: usize = 12 << 20;
+
+/// A log found in `logs\` or `bin\logs\`: its name in the zip, its path and
+/// when it was last written.
+struct FoundLog {
+    zip_name: String,
+    path: PathBuf,
+    modified: SystemTime,
+}
+
+/// The logs to take, in the order they go into the zip, and those left out:
+/// every `play.log` (larp's own, in folder order), then the [`OTHER_LOGS`]
+/// newest of the others, newest first. Pure: no file is read.
+fn pick_logs(mut found: Vec<FoundLog>, keep: usize) -> (Vec<FoundLog>, Vec<FoundLog>) {
+    let is_play =
+        |l: &FoundLog| l.path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("play.log"));
+    let (mut taken, mut others): (Vec<_>, Vec<_>) = found.drain(..).partition(is_play);
+    others.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.zip_name.cmp(&b.zip_name)));
+    let left_out = others.split_off(keep.min(others.len()));
+    taken.extend(others);
+    (taken, left_out)
+}
+
+/// `text` whole when it is at most `max` bytes, else its first `head` and
+/// last `tail` bytes, each cut at a line end, with one line between them
+/// saying how much was left out.
+fn head_and_tail(text: String, max: usize, head: usize, tail: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = head.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').map_or(end, |i| i + 1);
+    let mut start = text.len().saturating_sub(tail).max(end);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let start = if text.as_bytes()[start - 1] == b'\n' {
+        start
+    } else {
+        text[start..].find('\n').map_or(start, |i| start + i + 1)
+    };
+    let cut = start - end;
+    format!(
+        "{}[zip-logs: {:.1} MB cut from the middle of this log]\n{}",
+        &text[..end],
+        cut as f64 / (1 << 20) as f64,
+        &text[start..]
+    )
+}
+
+/// Adds the logs [`pick_logs`] takes from `logs\` and `bin\logs\`, each
+/// decoded, redacted and cut to [`head_and_tail`]; the zip names of those
+/// left out.
+fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
     for (dir, prefix) in [
         (root.join("logs"), "logs"),
         (bin_dir.join("logs"), "bin/logs"),
@@ -564,12 +629,24 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_text_file(entries, format!("{prefix}/{name}"), &p);
+                        let modified =
+                            ent.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+                        let zip_name = format!("{prefix}/{name}");
+                        found.push(FoundLog { zip_name, path: p, modified });
                     }
                 }
             }
         }
     }
+    let (taken, left_out) = pick_logs(found, OTHER_LOGS);
+    for log in taken {
+        if let Ok(bytes) = fs::read(&log.path) {
+            let clean = redact(&decode_text(&bytes), own_profile());
+            let clean = head_and_tail(clean, LOG_MAX, LOG_HEAD, LOG_TAIL);
+            entries.push((log.zip_name, clean.into_bytes()));
+        }
+    }
+    left_out.into_iter().map(|l| l.zip_name).collect()
 }
 
 pub fn run() -> Result<()> {
@@ -578,7 +655,7 @@ pub fn run() -> Result<()> {
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
+    let older_logs = add_logs(&mut entries, root, bin_dir);
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini
@@ -629,6 +706,12 @@ pub fn run() -> Result<()> {
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
+    }
+    if !older_logs.is_empty() {
+        println!(
+            "left out, older than the {OTHER_LOGS} newest logs: {}",
+            older_logs.join(", ")
+        );
     }
     if entries.is_empty() {
         println!("No log files found yet.");
@@ -875,6 +958,71 @@ mod encoding_tests {
             assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
             assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
         }
+    }
+
+    fn found(zip_name: &str, secs: u64) -> super::FoundLog {
+        super::FoundLog {
+            zip_name: zip_name.to_owned(),
+            path: std::path::PathBuf::from(zip_name),
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+        }
+    }
+
+    /// Every play.log, then the newest others, newest first; the rest are
+    /// named as left out.
+    #[test]
+    fn the_play_logs_and_the_newest_others_are_taken() {
+        let logs = vec![
+            found("logs/larp-series-s-20261201-100000.log", 1),
+            found("logs/play.log", 2),
+            found("logs/larp-series-s-20261203-100000.log", 3),
+            found("logs/larp-series-x-20261205-100000.log", 5),
+            found("bin/logs/play.log", 1),
+            found("logs/larp-series-s-20261204-100000.log", 4),
+        ];
+        let (taken, left_out) = super::pick_logs(logs, 2);
+        let names =
+            |l: &[super::FoundLog]| l.iter().map(|l| l.zip_name.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            names(&taken),
+            [
+                "logs/play.log",
+                "bin/logs/play.log",
+                "logs/larp-series-x-20261205-100000.log",
+                "logs/larp-series-s-20261204-100000.log",
+            ]
+        );
+        assert_eq!(
+            names(&left_out),
+            ["logs/larp-series-s-20261203-100000.log", "logs/larp-series-s-20261201-100000.log"]
+        );
+        // Fewer than the limit: all of them, none left out.
+        let (taken, left_out) = super::pick_logs(vec![found("logs/a.log", 1)], 5);
+        assert_eq!((taken.len(), left_out.len()), (1, 0));
+    }
+
+    /// A long log keeps its first and last lines, whole, and says how much
+    /// of the middle went; a short one is left as it is.
+    #[test]
+    fn a_long_log_keeps_its_start_and_its_end() {
+        let text: String = (0..1000).map(|i| format!("line {i:04}\n")).collect();
+        assert_eq!(super::head_and_tail(text.clone(), text.len(), 30, 30), text);
+        let cut = super::head_and_tail(text.clone(), 100, 30, 30);
+        let lines: Vec<&str> = cut.lines().collect();
+        // 30 bytes hold 3 whole lines of 10, at both ends.
+        assert_eq!(&lines[..3], ["line 0000", "line 0001", "line 0002"]);
+        assert!(lines[3].starts_with("[zip-logs: "));
+        assert!(lines[3].ends_with("cut from the middle of this log]"));
+        assert_eq!(&lines[4..], ["line 0997", "line 0998", "line 0999"]);
+        // A cut inside a line keeps only whole lines on both sides.
+        let cut = super::head_and_tail(text.clone(), 100, 35, 35);
+        let lines: Vec<&str> = cut.lines().collect();
+        assert_eq!(lines[2], "line 0002");
+        assert_eq!(&lines[4..], ["line 0997", "line 0998", "line 0999"]);
+        // Multi-byte characters at the cuts do not split.
+        let wide: String = "é".repeat(100);
+        let cut = super::head_and_tail(wide, 50, 21, 21);
+        assert!(cut.starts_with("éééééééééé[zip-logs"), "{cut}");
     }
 
     #[test]
