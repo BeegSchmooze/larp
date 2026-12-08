@@ -21,11 +21,12 @@ pub fn on(name: &str) -> bool {
 /// for a switch that is on unless turned off, or one whose default depends
 /// on the host. An empty value is the off word, as for [`on`].
 pub fn on_or(name: &str, default: bool) -> bool {
-    value_on_or(name, std::env::var_os(name).as_deref(), default)
+    on_or_in(name, std::env::var_os(name).as_deref(), default)
 }
 
-/// [`on_or`] of a value already read.
-fn value_on_or(name: &str, value: Option<&OsStr>, default: bool) -> bool {
+/// [`on_or`] of a value already read; `name` is only for the warning. For a
+/// reader that reads the variable once and caches its answer.
+pub fn on_or_in(name: &str, value: Option<&OsStr>, default: bool) -> bool {
     match value {
         None => default,
         Some(_) => value_on(name, value),
@@ -93,7 +94,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, value_on_or, word_in};
+    use super::{Said, said, on_or_in, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -149,7 +150,7 @@ mod tests {
     #[test]
     fn on_or_takes_the_default_only_when_unset() {
         let on_or =
-            |value: Option<&str>, default| value_on_or("LARP_TEST", value.map(OsStr::new), default);
+            |value: Option<&str>, default| on_or_in("LARP_TEST", value.map(OsStr::new), default);
         assert!(on_or(None, true));
         assert!(!on_or(None, false));
         // A set value is read as any switch, whatever the default.
