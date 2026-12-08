@@ -490,7 +490,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod frame_interval_tests {
     use super::{
-        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, stamp_until_settled,
+        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, restamp_begun,
         title_interval_us,
     };
 
@@ -576,16 +576,27 @@ mod frame_interval_tests {
         assert_eq!(ring[2][2], 16_666);
     }
 
+    /// The interleaving the apply's scan alone cannot see: the title's begin
+    /// of frame 3 reads the old global and is paused before it bumps the next
+    /// id; the apply writes the new global and scans (the next id is still 3,
+    /// so frame 3 is not among the records); the begin resumes, bumps the id
+    /// and stamps the old interval. Its detour then reads the new global and
+    /// puts the record right. Also the begin paused after the bump: the scan
+    /// stamps the record, the begin overwrites it, its detour restores it.
     #[test]
-    fn a_frame_stamped_with_the_old_interval_during_the_looks_is_put_right() {
-        // Frame 2 begun, 3 next. The title's begin, on another thread, read
-        // the global before it was written and stamps frame 3 with the old
-        // interval during the first look's settle, after bumping the next id;
-        // during the second it stamps frame 2's record with it again.
+    fn a_begin_paused_across_the_apply_is_put_right_by_its_own_detour() {
+        let target = SETTINGS
+            .iter()
+            .find(|d| d.key == "frame_rate")
+            .unwrap()
+            .target;
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        let mut global = 33_333u32;
         let mut ring = [[33_333u32; 8]; 4];
         let mut ids = [2u64, 2u64, 3u64];
         let at = IntervalPlaces {
-            global: 0,
+            global: &raw mut global as usize,
             ring: ring.as_mut_ptr() as usize,
             ring_len: 4,
             record_size: 32,
@@ -593,27 +604,36 @@ mod frame_interval_tests {
             ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
             next_id: &raw mut ids[2] as usize,
         };
-        let mut settles = 0;
-        // SAFETY: memory laid out as `at`; the closure writes it as the
-        // title's begin would.
+        let record3 = at.record_interval(3).unwrap() as *mut u32;
+        // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`;
+        // the writes below are the title's begin's.
         unsafe {
-            stamp_until_settled(&at, 16_666, || {
-                settles += 1;
-                match settles {
-                    1 => {
-                        (at.next_id as *mut u64).write_volatile(4);
-                        (at.record_interval(3).unwrap() as *mut u32).write_volatile(33_333);
-                    }
-                    2 => (at.record_interval(2).unwrap() as *mut u32).write_volatile(33_333),
-                    _ => {}
-                }
-            });
+            // Paused before the bump: the begin holds the old global.
+            let cached = (at.global as *const u32).read();
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+            assert_eq!(ring[2][2], 16_666, "the scan stamps frame 2");
+            (at.next_id as *mut u64).write(4);
+            record3.write(cached);
+            assert_eq!(record3.read(), 33_333, "the begin stamped the old interval");
+            restamp_begun(&at, 3);
+            assert_eq!(record3.read(), 16_666, "its detour put it right");
+
+            // Paused after the bump (frame 4, next id 5 already): the scan
+            // stamps it, the begin overwrites it, its detour restores it.
+            let record4 = at.record_interval(4).unwrap() as *mut u32;
+            let cached = (at.global as *const u32).read();
+            (at.next_id as *mut u64).write(5);
+            put(block, target, 40.0);
+            frame_interval_ahead(block, target, &at);
+            assert_eq!(record4.read(), 25_000, "the scan stamps frame 4");
+            record4.write(cached);
+            restamp_begun(&at, 4);
+            assert_eq!(record4.read(), 25_000, "its detour put it right");
+
+            // No frame begun (all ones): nothing written.
+            restamp_begun(&at, u64::MAX);
         }
-        assert_eq!(ring[2][2], 16_666, "frame 2 put right");
-        assert_eq!(ring[3][2], 16_666, "frame 3 put right");
-        // The first look stamps frame 2; the next two each rewrite a stale
-        // stamp; two clean looks settle.
-        assert_eq!(settles, 5);
     }
 }
 
@@ -982,11 +1002,6 @@ impl IntervalPlaces {
     }
 }
 
-/// How long [`frame_interval_ahead`] lets the title's frame begin run between
-/// its looks, and how many looks it takes at most.
-const SETTLE: std::time::Duration = std::time::Duration::from_micros(20);
-const LOOKS: u32 = 32;
-
 /// The frame interval in microseconds the title's settings apply makes of a
 /// frame-rate cap: the cap at most 1000 and 0 read as 1000, 1000000 divided
 /// by it in f32 and cut to a whole number, as its code does.
@@ -1005,18 +1020,16 @@ fn title_interval_us(cap: u32) -> u32 {
 /// The apply of a change made in F10 runs on another thread than the title's
 /// frame begin (+0x1df4dc0), which takes no lock: it reads the global, bumps
 /// the next frame id, stamps the record, and only then publishes the id as
-/// begun. So the global is written first (every frame whose begin reads it
-/// after that is stamped by the title), then each record from the oldest
-/// frame in flight up to the next id less one, and the writes are checked
-/// again after [`SETTLE`] until two looks in a row find the next id unchanged
-/// and every record holding the interval: a begin that read the global just
-/// before the write, and stamped the old interval after it, is put right at
-/// the next look. The present side reads the record only after the title's
-/// apply raises its flag, which is after this returns. All writes are aligned
-/// u32s in the title's own global and ring, so a look that still loses (a
-/// begin preempted for all the looks inside its few instructions) leaves the
-/// title as it was without this: the cap reaches the device with the next
-/// change.
+/// begun. A begin can read the old global before the write here and stamp
+/// it after any scan, so the two sides meet in a store-then-load handshake:
+/// this writes the global, fences, then reads the next id and stamps every
+/// record before it; the begin's detour ([`frame_begun`]) lets the title's
+/// begin finish, fences, then reads the global and stamps the frame it just
+/// began. With a full fence on both sides at least one of them sees the
+/// other's store: either this sees the begin's next id (and stamps its
+/// record), or the begin's detour sees the new global (and stamps it
+/// itself). The present side reads the record only after the title's apply
+/// raises its flag, which is after this returns.
 ///
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, and
@@ -1034,36 +1047,41 @@ unsafe fn frame_interval_ahead(block: *const u8, cap_target: Target, at: &Interv
         if global.read_volatile() != want {
             global.write_volatile(want);
         }
-        stamp_until_settled(at, want, || {
-            let start = std::time::Instant::now();
-            while start.elapsed() < SETTLE {
-                std::hint::spin_loop();
-            }
-        });
+        // The handshake's fence: the global's store before the next id's load.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let next = (at.next_id as *const u64).read_volatile();
+        at.stamp_in_flight(next, want);
     }
 }
 
-/// [`IntervalPlaces::stamp_in_flight`] until two looks in a row, with
-/// `settle` run after each, find the next frame id unchanged and every
-/// record holding `want`; [`LOOKS`] at most.
+/// After the title's frame begin returned `id` (all ones when it began
+/// none), on its own thread: the frame's record restamped with the global
+/// as it is now, the other half of [`frame_interval_ahead`]'s handshake. The
+/// begin read the global before it bumped the next id; if an apply wrote a
+/// new one in between, after its own scan, the record holds the old interval
+/// and is put right here. Nothing is written while they agree.
+pub fn frame_begun(id: u64) {
+    if let Some(at) = FRAME_INTERVAL.get() {
+        // SAFETY: the running title's places, set from its image.
+        unsafe { restamp_begun(at, id) };
+    }
+}
+
+/// [`frame_begun`] for the places `at`.
 ///
 /// # Safety
-/// As [`IntervalPlaces::stamp_in_flight`].
-unsafe fn stamp_until_settled(at: &IntervalPlaces, want: u32, mut settle: impl FnMut()) {
-    let next_id = at.next_id as *const u64;
-    let mut settled = 0;
-    for _ in 0..LOOKS {
-        // SAFETY: by contract.
-        let (next, held) = unsafe {
-            let next = next_id.read_volatile();
-            (next, at.stamp_in_flight(next, want))
-        };
-        settle();
-        // SAFETY: by contract.
-        let same = unsafe { next_id.read_volatile() } == next;
-        settled = if held && same { settled + 1 } else { 0 };
-        if settled == 2 {
-            break;
+/// `at` must be the places of the running title (or of memory laid out as
+/// them).
+unsafe fn restamp_begun(at: &IntervalPlaces, id: u64) {
+    let Some(record) = at.record_interval(id) else { return };
+    // The handshake's fence: the begin's stores before the global's load.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: the title's u32 global and an aligned u32 in its ring.
+    unsafe {
+        let now = (at.global as *const u32).read_volatile();
+        let record = record as *mut u32;
+        if record.read_volatile() != now {
+            record.write_volatile(now);
         }
     }
 }

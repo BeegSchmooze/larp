@@ -732,6 +732,10 @@ pub struct FrameInterval {
     /// begin bumps it before it stamps the record and publishes the begun
     /// id after, on its own thread, without a lock.
     pub next_id: usize,
+    /// The frame begin (`(out, publish, r8) -> id`, all ones when it begins
+    /// none), detoured so that the frame it began is restamped with the
+    /// global as it is after it returned (`larp_hle::settings::frame_begun`).
+    pub begin: Function,
 }
 
 /// The title's own globals for the world LOD scale and the distance made of
@@ -1869,6 +1873,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             begun_id: 0x6CE_E300,
             shown_id: 0x6CE_E308,
             next_id: 0x75D_EDB8,
+            // push rsi, rdi, rbx; sub rsp, 20h; cmp byte [rip+57e9ff2h], 1.
+            begin: Function {
+                rva: 0x1DF_4DC0,
+                entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D, 0xF2, 0x9F, 0x7E, 0x05, 0x01],
+                rip_relative: &[9],
+            },
         },
     }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
