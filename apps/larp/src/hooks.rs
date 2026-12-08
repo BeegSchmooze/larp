@@ -2392,15 +2392,21 @@ pub fn settings(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
         }
     }
-    larp_hle::settings::frame_interval_at(base, &m.frame_interval);
-    let f = &m.frame_interval.begin;
-    // SAFETY: as above.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_begun as *const () as usize, &FRAME_BEGIN) } {
-        Ok(()) => tracing::debug!("hook: frame begin at title+{:#x} (frame interval restamped)", f.rva),
-        Err(e) => tracing::warn!(
-            "settings: frame begin at title+{:#x} not placed: {e}; a frame-rate cap changed in F10 may need a second change",
-            f.rva
-        ),
+    if larp_core::switch::on("LARP_NO_FRAME_RESTAMP") {
+        // Neither the places nor the detour: a cap changed in F10 is applied
+        // as before this hook (it may need a second change, #1355).
+        tracing::info!("settings: LARP_NO_FRAME_RESTAMP set; frames in flight keep the frame interval they began with");
+    } else {
+        larp_hle::settings::frame_interval_at(base, &m.frame_interval);
+        let f = &m.frame_interval.begin;
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_begun as *const () as usize, &FRAME_BEGIN) } {
+            Ok(()) => tracing::debug!("hook: frame begin at title+{:#x} (frame interval restamped)", f.rva),
+            Err(e) => tracing::warn!(
+                "settings: frame begin at title+{:#x} not placed: {e}; a frame-rate cap changed in F10 may need a second change",
+                f.rva
+            ),
+        }
     }
     larp_hle::settings::hooked(m, live);
 }
