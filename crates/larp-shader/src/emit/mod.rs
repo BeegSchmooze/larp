@@ -188,6 +188,8 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   256 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads.
 ///   128 eliminates or narrows provably redundant `v_mul_legacy_f32`
 ///   zero-guards.
 ///
