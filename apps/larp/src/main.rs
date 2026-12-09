@@ -384,6 +384,15 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    if cfg.game_dir.is_none() {
+        // `series-s.cmd` / `series-x.cmd` set the cache and data folders in
+        // the launcher's own process and clear inherited `LARP_*`, so a
+        // separate shell cannot see the folders the game was given.
+        println!("note        : LARP_GAME_DIR is not set, so these are this process's own defaults, not");
+        println!("              necessarily the folders a launcher (series-s.cmd / series-x.cmd) gives the game:");
+        println!("              it sets them, and clears other LARP_* variables, in its own process only.");
+        println!("              Set LARP_GAME_DIR, LARP_CACHE_DIR and LARP_DATA_DIR as the launcher does to see those.");
+    }
     // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
     // shown without making it. Its settings file is the title's, named by
     // the game folder's manifest.
@@ -422,6 +431,11 @@ fn pipelines_shown(
             dir,
             format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
         ),
+        None if settings.is_none() => (
+            cache_dir.join("pipelines"),
+            "the cache's pipelines folder, this process's default; no title settings.ini read (LARP_GAME_DIR not set)"
+                .to_owned(),
+        ),
         None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
     }
 }
@@ -440,6 +454,11 @@ fn config_shows_the_pipeline_folder_run_uses() {
     assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
     let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
     assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
+    // No game folder (a shell apart from the launcher): said to be this
+    // process's default, not the game's folder.
+    let (dir, from) = pipelines_shown(cache, None, None, None);
+    assert_eq!(dir, cache.join("pipelines"));
+    assert!(from.contains("this process's default") && from.contains("LARP_GAME_DIR not set"), "{from}");
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths, and the compiled pipeline folder with what chose it (`LARP_PIPELINE_CACHE_DIR`, `pipeline_cache_dir` in the title's `settings.ini`, or the cache's `pipelines`). |
 
-`larp.exe config` also checks that the cache, data and pipeline folders are outside the source tree. It shows the pipeline folder without making it. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
+`larp.exe config` also checks that the cache, data and pipeline folders are outside the source tree. It shows the pipeline folder without making it. Run from a shell apart from the launcher (no `LARP_GAME_DIR`), it says the paths are that process's own defaults: `series-s.cmd` / `series-x.cmd` set the cache and data folders in their own process only. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
 
 ---
 
