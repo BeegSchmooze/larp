@@ -704,6 +704,10 @@ impl HostPipeline {
             translation(s, quad, false)?;
         }
         let host = host()?;
+        // The adapter does not change for the process: ask DXGI once, not
+        // once per pipeline.
+        static IS_AMD: OnceLock<bool> = OnceLock::new();
+        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
 
         let (params, _ranges, bound) = bindings(&stages)?;
         // The translation each stage runs.
@@ -745,7 +749,16 @@ impl HostPipeline {
             tracing::warn!(dwords, direct, ?shaders, "host root signature: refused, its stages' bindings pass 64 dwords");
             return None;
         }
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        if is_amd {
+            note_root_cost(&params);
+        }
+        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
+        let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        } else {
+            denied_stages(&visible)
+        };
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1261,6 +1274,116 @@ fn mesh_pipeline(
 /// The bytes of a stage's shader code, borrowed from its translation (none
 /// for an absent stage): what [`HostPipeline::new`]'s `code` points the
 /// description at.
+/// Root-descriptor flags for a non-tabled root parameter (#5497): the host's
+/// read-only layer tables (`SLOT_STRIDES`, `SLOT_SHIFTS`) are static while set
+/// at execute; everything else stays volatile.
+fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    match kind {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+            if matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
+        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+    }
+}
+
+/// the win. Never enabled when `!is_amd`.
+fn constants_first(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
+}
+
+/// On AMD (`is_amd()`), set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`
+/// for graphics stages absent from the pipeline. Temporary A/B kill-switch
+/// `LARP_ROOT_DENY_UNUSED=0` disables this for comparison; remove the env var
+/// once RX 9070 XT A/B confirms the win. Never enabled when `!is_amd`.
+fn deny_unused_stages(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
+}
+
+/// Root dwords one AMD graphics stage can take before the driver spills the
+/// rest of its root arguments to memory: an estimate of the user-data SGPRs
+/// left after the ones the driver keeps for itself (heap bases, spill table
+/// pointer), not a documented limit. It only drives the debug note in
+/// `note_root_cost`.
+const ROOT_DWORD_BUDGET: u32 = 13;
+
+/// `(total_dwords, max_stage_dwords)` across `params` using D3D12 root cost
+/// rules (constants = `Num32BitValues`, descriptor table = 1, root view = 2).
+pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut all = 0u32;
+    let mut vs = 0u32;
+    let mut ms = 0u32;
+    let mut ps = 0u32;
+    for p in params {
+        // SAFETY: `ParameterType` selects the active union field.
+        let cost = unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            }
+        };
+        total += cost;
+        match p.ShaderVisibility {
+            D3D12_SHADER_VISIBILITY_ALL => all += cost,
+            D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
+            D3D12_SHADER_VISIBILITY_MESH => ms += cost,
+            D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
+            // Translated pipelines give geometry, hull, domain and
+            // amplification no root parameter of their own, so the
+            // per-stage maximum leaves them out; they still count in `total`.
+            _ => {}
+        }
+    }
+    let most = all + vs.max(ms).max(ps);
+    (total, most)
+}
+
+fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PIPELINES: AtomicU64 = AtomicU64::new(0);
+    static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+    let n = PIPELINES.fetch_add(1, Ordering::Relaxed) + 1;
+    let (total, most) = root_cost(params);
+    if most > ROOT_DWORD_BUDGET {
+        let over = OVER_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
+        if over.is_power_of_two() {
+            tracing::debug!(
+                total_dwords = total,
+                max_stage_dwords = most,
+                budget = ROOT_DWORD_BUDGET,
+                over_budget = over,
+                pipelines = n,
+                "amd root signature exceeds 13-dword user-data budget"
+            );
+        }
+    }
+}
+
+/// The stages a graphics root signature denies root access to: those no
+/// translated pipeline runs (hull, domain, amplification), plus any of vertex,
+/// mesh, and pixel absent from `visible`. Geometry access is kept because
+/// `rect_list_gs` may be attached after the root signature is created.
+pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    for (stage, flag) in [
+        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
+    ] {
+        if !visible.contains(&stage) {
+            deny |= flag;
+        }
+    }
+    deny
+}
+
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
@@ -1402,7 +1525,7 @@ fn bindings_as(
                         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                             ShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            Flags: root_descriptor_flags(kind, slot),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1433,6 +1556,7 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -1449,7 +1573,8 @@ fn root_signature(
                 pStaticSamplers: samplers.as_ptr(),
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | deny,
             },
         },
     };
