@@ -1384,6 +1384,13 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
     deny
 }
 
+/// `LARP_LISTS_STATIC=1`: the table lists (`t<SLOT_TABLES>`) are declared
+/// `DATA_STATIC_WHILE_SET_AT_EXECUTE` instead of `DATA_VOLATILE` (diagnostic).
+fn lists_static() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_LISTS_STATIC"))
+}
+
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
@@ -1501,7 +1508,13 @@ fn bindings_as(
                         BaseShaderRegister: u32::from(slot),
                         RegisterSpace: ROOT_CBV_SPACE,
                         Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                            | if !uav && lists_static() {
+                                // The lists are written before the list runs and never by
+                                // the card: static while set at execute.
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            } else {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            },
                         OffsetInDescriptorsFromTableStart: 0,
                     }));
                     let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
