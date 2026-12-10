@@ -71,8 +71,12 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then), the mesh LocalSize=32 folding mode, and any active
+        // NVIDIA host-float bits.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            larp_shader::emit::mesh_ls32() as u8,
+        ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
