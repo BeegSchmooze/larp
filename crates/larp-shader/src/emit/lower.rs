@@ -4910,6 +4910,13 @@ pub fn set_host_nvidia(nvidia: bool) {
 }
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+/// Whether a 16-bit raw-buffer read at a provably even offset skips the
+/// read of the next dword (`LARP_NARROW16_ALIGN`; on unless `0`).
+pub fn narrow16_align() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NARROW16_ALIGN").map_or(true, |v| v.trim() != "0"))
+}
+
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -13675,7 +13682,16 @@ impl<'a> Lower<'a> {
         let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
         // `slot <= SLOT_STRIDES_COUNT - 1` (`0x1f_ffff`), so `byte <= 0x7f_fffc <= 0x7fff_ffc0`.
         let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
-        self.s.m.extract(c, r, 0)
+        let shift = self.s.m.extract(c, r, 0);
+        if narrow16_align() {
+            // Every shift is a multiple of 4 (0, 4, 8, 12 or
+            // `SHIFT_STRUCTURE`): the mask changes no value and lets
+            // `known_align` see that offsets through the view keep their
+            // alignment.
+            let mask = self.s.m.i32(!3u32);
+            return self.s.m.bin(c, Bin::And, shift, mask);
+        }
+        shift
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -18095,7 +18111,9 @@ impl<'a> Lower<'a> {
                 };
                 let low = dword(self, aligned, raw_in_bounds);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
+                // A 16-bit value at an even byte never starts at a dword's
+                // last byte, so the next dword is not read (after #5517).
+                if bits == 16 && !(narrow16_align() && self.s.m.known_align(byte, 12) >= 2) {
                     let high = dword(self, next, false);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
