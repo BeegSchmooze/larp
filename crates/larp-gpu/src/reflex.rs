@@ -366,16 +366,17 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
 
 /// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
 /// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
+/// Streamline PCL frame markers active while allowing one queued frame ahead so
+/// copy-queue work can overlap with graphics work instead of waiting behind the
+/// pre-tick sleep. It does not hold while frame generation runs: [`tick_begin`]
+/// sleeps then whatever this says.
 fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
         if !on {
             tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0) while no frame generation runs; Streamline Reflex & PCL markers remain active"
             );
         }
         on
@@ -387,7 +388,11 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    // Frame generation paces on the sleep: without it the title's frames
+    // ran 39 ms instead of 24 (RTX 4080, DLSS 2x) with the card idle a
+    // fifth of the time, so `LARP_REFLEX_SLEEP=0` holds only while no
+    // generator runs.
+    if sleep_enabled() || crate::dlssfg::generated_each() > 0 {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
