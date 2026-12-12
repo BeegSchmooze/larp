@@ -709,7 +709,7 @@ impl HostPipeline {
         static IS_AMD: OnceLock<bool> = OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
 
-        let (params, _ranges, bound) = bindings(&stages)?;
+        let (params, _ranges, bound) = bindings(&stages, constants_first(is_amd))?;
         // The translation each stage runs.
         let picked: Vec<&Translated> = stages
             .iter()
@@ -1288,6 +1288,42 @@ fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> D3D12_ROO
     }
 }
 
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Pushes one user-data root constants parameter per stage of `stages`
+/// (`(dwords, visibility)`, none where `dwords == 0`) onto `params`, before
+/// any root view, and returns each stage's `(root index, dwords)`.
+pub(crate) fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let at = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (at, dwords)
+            })
+        })
+        .collect()
+}
+
+/// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
+/// any stage's root views. Temporary A/B kill-switch `LARP_ROOT_CONSTANTS_FIRST=0`
+/// disables this for comparison; remove the env var once RX 9070 XT A/B confirms
 /// the win. Never enabled when `!is_amd`.
 fn constants_first(is_amd: bool) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
@@ -1411,27 +1447,46 @@ fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
 /// (alive until the root signature is made) and the stages bound. Past 64 dwords
 /// the stages with root SRVs of table constant views read those through the
 /// lists instead, as before they had them: a pipeline that fit then still fits.
+/// With `hoist` (AMD, [`constants_first`]), every stage's user-data root
+/// constants come ahead of all root views ([`hoist_user_data`]).
 fn bindings(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    hoist: bool,
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
-    let made = bindings_as(stages, &vec![false; stages.len()])?;
+    let made = bindings_as(stages, &vec![false; stages.len()], hoist)?;
     let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty()).collect();
     if root_dwords(&made.0) <= 64 || !promoted.contains(&true) {
         return Some(made);
     }
-    bindings_as(stages, &promoted).or(Some(made))
+    bindings_as(stages, &promoted, hoist).or(Some(made))
 }
 
 /// [`bindings`] with the stages `lists` names reading through the lists.
 fn bindings_as(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     lists: &[bool],
+    hoist: bool,
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
     // The root signature the translated shaders' bindings define.
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut bound = Vec::new();
-    for (&(shader, visibility, quad), &lists) in stages.iter().zip(lists) {
+    // On AMD, place every stage's user-data root constants ahead of all
+    // root views so hot per-draw constants stay in the first user-data
+    // SGPRs instead of spilling behind another stage's descriptors (#5401).
+    let user_data = if hoist {
+        let wanted = stages
+            .iter()
+            .zip(lists)
+            .map(|(&(shader, visibility, quad), &lists)| {
+                Some((translation(shader, quad, lists)?.host.user_data_dwords(), visibility))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        hoist_user_data(&mut params, &wanted)
+    } else {
+        vec![None; stages.len()]
+    };
+    for (k, (&(shader, visibility, quad), &lists)) in stages.iter().zip(lists).enumerate() {
         let translated = translation(shader, quad, lists)?;
         let t = &translated.host;
         let mut stage = Stage {
@@ -1447,20 +1502,11 @@ fn bindings_as(
             lists,
             plan: Plan::of(translated),
         };
+        stage.user_data = user_data[k];
         let dwords = t.user_data_dwords();
-        if dwords > 0 {
+        if dwords > 0 && stage.user_data.is_none() {
             stage.user_data = Some((params.len() as u32, dwords));
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: USER_DATA_SPACE,
-                        Num32BitValues: dwords,
-                    },
-                },
-                ShaderVisibility: visibility,
-            });
+            params.push(user_data_param(dwords, visibility));
         }
         for (slots, kind, out) in [
             (
@@ -1940,14 +1986,14 @@ mod direct_tests {
 
         let vs = shader("vertex", user_data(40), larp_shader::emit::host::stub_ps());
         let (params, _ranges, bound) =
-            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
+            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], false).expect("translated");
         assert_eq!(root_dwords(&params), 40 + 1);
         assert_eq!(bound.iter().map(|s| s.lists).collect::<Vec<_>>(), [false, true]);
         assert!(bound[1].plan.direct.is_empty() && bound[1].translated().host.root_srvs == [SLOT_TABLES]);
 
         let vs = shader("vertex", user_data(32), larp_shader::emit::host::stub_ps());
         let (params, _ranges, bound) =
-            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
+            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], false).expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
     }

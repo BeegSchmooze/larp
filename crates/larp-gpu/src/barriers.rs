@@ -2030,7 +2030,8 @@ mod tests {
             (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
             (LAYOUT_DEPTH_STENCIL_READ, false, LAYOUT_DEPTH_STENCIL_READ),
             (LAYOUT_COMMON, false, LAYOUT_COMMON),
-            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ),
+            // Kept (#5502: compressed shader reads stay compressed; in-list copies bracket).
+            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_SHADER_RESOURCE),
             (LAYOUT_UNORDERED_ACCESS, true, LAYOUT_COMMON),
             (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
         ];
