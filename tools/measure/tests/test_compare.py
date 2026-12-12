@@ -268,6 +268,29 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(candidate_path.read_text(encoding="utf-8"), original)
 
+    def test_cli_refuses_hard_links_before_writing_either_output(self):
+        for target in ("baseline", "candidate", "other output"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                before, after = directory / "before.json", directory / "after.json"
+                before.write_text(json.dumps(make_report("baseline")), encoding="utf-8")
+                after.write_text(json.dumps(make_report("candidate")), encoding="utf-8")
+                report, summary = directory / "compare.json", directory / "compare.md"
+                report.write_bytes(b"previous report")
+                linked = {"baseline": before, "candidate": after, "other output": report}[target]
+                try:
+                    summary.hardlink_to(linked)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"hard links unavailable: {exc}")
+                original = {p: p.read_bytes() for p in (before, after, report, summary)}
+                with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    code = compare.main([
+                        str(before), str(after), "--report", str(report), "--summary-md", str(summary),
+                    ])
+                self.assertEqual(code, 2)
+                for path, contents in original.items():
+                    self.assertEqual(path.read_bytes(), contents)
+
     def test_cli_writes_json_and_markdown(self):
         with tempfile.TemporaryDirectory(prefix="larp-compare-test-") as temp:
             directory = Path(temp)

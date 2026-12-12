@@ -331,6 +331,14 @@ def load_report(path: Path) -> dict:
     return report
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    # Hard links can have different resolved paths. New outputs have no file ID yet.
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return left.resolve() == right.resolve()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="compare.py",
@@ -368,12 +376,10 @@ def main(argv: list[str] | None = None) -> int:
         summary_path = Path(args.summary_md) if args.summary_md else candidate_path.with_name(
             candidate_path.stem + ".compare.md"
         )
-        input_paths = {baseline_path.resolve(), candidate_path.resolve()}
-        report_output = report_path.resolve()
-        summary_output = summary_path.resolve()
-        if report_output in input_paths or summary_output in input_paths:
-            raise ValueError("output paths must not overwrite either input report")
-        if report_output == summary_output:
+        for output in (report_path, summary_path):
+            if _same_file(output, baseline_path) or _same_file(output, candidate_path):
+                raise ValueError("output paths must not overwrite either input report")
+        if _same_file(report_path, summary_path):
             raise ValueError("JSON and Markdown output paths must be different")
         report_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
                                encoding="utf-8", newline="\n")
