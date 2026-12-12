@@ -341,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threshold-percent", type=float, default=5.0,
                         help="minimum relative change to count as improved/regressed (default: 5)")
     parser.add_argument("--allow-mismatch", action="store_true",
-                        help="compare even when scene, console, game, save, host, or PresentMon identity differs")
+                        help="compare even when scene, console, game, save, host, PresentMon identity, or measurement duration differs")
     parser.add_argument("--report", help="output comparison JSON (default: beside candidate report)")
     parser.add_argument("--summary-md", help="output Markdown summary (default: beside candidate report)")
     parser.add_argument("--fail-on-regression", action="store_true",
