@@ -361,22 +361,25 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 }
 
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active while allowing one queued frame ahead so
-/// copy-queue work can overlap with graphics work instead of waiting behind the
-/// pre-tick sleep. It does not hold while frame generation runs: [`tick_begin`]
-/// sleeps then whatever this says.
+/// Whether [`tick_begin`] invokes the driver's pre-tick sleep while no frame
+/// generation runs (`LARP_REFLEX_SLEEP=1`; default off). The sleep left
+/// the update thread about 9 ms of a 24 ms frame (RTX 4080, Series X
+/// settings): the title's own CPU spikes every 8 to 12 frames then starved
+/// the card, and its frames went 40 ms with the next ones short (95th
+/// percentile 31-39 ms against 23 without the sleep, median 0.6 ms slower).
+/// Without it one queued frame absorbs those spikes. Reflex stays on and
+/// its markers with it; while frame generation runs, [`tick_begin`] sleeps
+/// whatever this says, since the generation paces on the sleep.
 fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
         if !on {
             tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0) while no frame generation runs; Streamline Reflex & PCL markers remain active"
+                "Reflex: pre-tick CPU sleep only while frame generation runs (LARP_REFLEX_SLEEP=1 for always); Reflex & PCL markers remain active"
             );
         }
         on
@@ -574,8 +577,8 @@ mod tests {
     use super::parse_sleep_enabled;
 
     #[test]
-    fn reflex_sleep_defaults_on_and_honors_disable_values() {
-        assert!(parse_sleep_enabled(None));
+    fn reflex_sleep_defaults_off_and_honors_values() {
+        assert!(!parse_sleep_enabled(None));
         assert!(parse_sleep_enabled(Some("")));
         assert!(parse_sleep_enabled(Some("1")));
         assert!(parse_sleep_enabled(Some("true")));
