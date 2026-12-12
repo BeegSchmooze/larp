@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compare
 
 
@@ -131,7 +133,7 @@ class CompareTests(unittest.TestCase):
 
         allowed = compare.compare_reports(baseline, candidate, allow_mismatch=True)
         self.assertTrue(allowed["comparable"])
-        self.assertIn("identity mismatches were explicitly allowed", " ".join(allowed["warnings"]))
+        self.assertIn("comparability mismatches were explicitly allowed", " ".join(allowed["warnings"]))
 
     def test_configuration_changes_are_warnings_not_identity_failures(self):
         baseline = make_report("baseline")
@@ -157,6 +159,66 @@ class CompareTests(unittest.TestCase):
         card = next(item for item in result["metrics"] if item["key"] == "card_vram_mb")
         self.assertEqual(card["assessment"], "informational")
         self.assertEqual(card["change_percent"], -10.0)
+
+    def test_capture_duration_mismatch_is_inconclusive_unless_allowed(self):
+        baseline = make_report("baseline")
+        candidate = make_report("candidate")
+        candidate["capture"]["seconds"] = 600.0
+        candidate["metrics"]["frames_over_250ms"] = 4
+
+        result = compare.compare_reports(baseline, candidate)
+
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertTrue(any(
+            "captured duration differs by more than 5%" in item
+            for item in result["mismatches"]
+        ))
+
+        allowed = compare.compare_reports(baseline, candidate, allow_mismatch=True)
+        self.assertTrue(allowed["comparable"])
+        self.assertEqual(allowed["verdict"], "regressed")
+        self.assertTrue(any(
+            "comparability mismatches were explicitly allowed" in item
+            for item in allowed["warnings"]
+        ))
+
+    def test_requested_measurement_window_mismatch_is_inconclusive(self):
+        baseline = make_report("baseline")
+        candidate = make_report("candidate", measure_sec=600)
+
+        result = compare.compare_reports(baseline, candidate)
+
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertTrue(any(
+            "requested measurement window differs by more than 5%" in item
+            for item in result["mismatches"]
+        ))
+
+    def test_missing_capture_duration_is_inconclusive(self):
+        baseline = make_report("baseline")
+        candidate = make_report("candidate")
+        candidate["capture"]["seconds"] = None
+
+        result = compare.compare_reports(baseline, candidate)
+
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertTrue(any(
+            "captured duration is missing" in item
+            for item in result["mismatches"]
+        ))
+
+    def test_duration_difference_within_five_percent_remains_comparable(self):
+        baseline = make_report("baseline")
+        candidate = make_report("candidate", measure_sec=312)
+        candidate["capture"]["seconds"] = 312.0
+
+        result = compare.compare_reports(baseline, candidate)
+
+        self.assertTrue(result["comparable"])
+        self.assertEqual(result["verdict"], "unchanged")
 
     def test_invalid_capture_is_inconclusive(self):
         baseline = make_report("baseline")

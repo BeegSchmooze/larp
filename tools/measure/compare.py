@@ -196,13 +196,24 @@ def compare_reports(
     if before_larp and before_larp == after_larp:
         warnings.append("Larp binary hashes are identical; this comparison may not test a new build")
 
-    for path, label in ((("measure_sec",), "requested measurement window"),
-                        (("capture", "seconds"), "captured duration")):
+    for path, label in (
+        (("measure_sec",), "requested measurement window"),
+        (("capture", "seconds"), "captured duration"),
+    ):
         before = _number(_get(baseline, *path))
         after = _number(_get(candidate, *path))
-        if before is not None and after is not None and before > 0:
-            if abs(after - before) / before > 0.05:
-                warnings.append(f"{label} differs by more than 5%")
+        if before is None or after is None:
+            message = f"{label} is missing from one or both reports"
+            if path == ("capture", "seconds"):
+                mismatches.append(message)
+            else:
+                warnings.append(message)
+            continue
+        denominator = max(abs(before), abs(after))
+        if denominator and abs(after - before) / denominator > 0.05:
+            mismatches.append(
+                f"{label} differs by more than 5%: baseline {before:g}s, candidate {after:g}s"
+            )
 
     capture_ok = True
     for name, report in (("baseline", baseline), ("candidate", candidate)):
@@ -215,7 +226,7 @@ def compare_reports(
 
     comparable = capture_ok and (allow_mismatch or not mismatches)
     if mismatches and allow_mismatch:
-        warnings.append("identity mismatches were explicitly allowed; interpret the comparison cautiously")
+        warnings.append("comparability mismatches were explicitly allowed; interpret the comparison cautiously")
 
     metrics = [
         _compare_metric(baseline, candidate, key, label, direction, threshold_percent, "performance")
@@ -330,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threshold-percent", type=float, default=5.0,
                         help="minimum relative change to count as improved/regressed (default: 5)")
     parser.add_argument("--allow-mismatch", action="store_true",
-                        help="compare even when scene, console, game, host, or PresentMon identity differs")
+                        help="compare even when scene, console, game, save, host, or PresentMon identity differs")
     parser.add_argument("--report", help="output comparison JSON (default: beside candidate report)")
     parser.add_argument("--summary-md", help="output Markdown summary (default: beside candidate report)")
     parser.add_argument("--fail-on-regression", action="store_true",
