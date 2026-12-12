@@ -449,6 +449,9 @@ pub(crate) fn bracket_in_list(
         there.push(to);
         back.push(from);
     }
+    if !there.is_empty() {
+        list.note_bracket(texture);
+    }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)

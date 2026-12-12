@@ -3900,11 +3900,16 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// The layer took it to a copy layout and back inside the list
+    /// (`barriers::bracket_in_list`): a layout change that is not the
+    /// title's, which another queue's reads must be ordered against
+    /// ([`TexUse::bracket`]).
+    bracket: bool,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false, bracket: false }
     }
 }
 
@@ -6061,7 +6066,9 @@ impl Touch {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                let e = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
+                e.write |= n.write;
+                e.bracket |= n.bracket;
             }
             {
                 let deferred = list.deferred();
@@ -12759,6 +12766,17 @@ impl HostList {
     ///    exact without unnecessary layout transitions).
     /// 3. Otherwise (an unsubmitted concurrent list transitioned `copy` from a
     ///    write layout to read), fall back to `WHOLE` in `fallback_layout`.
+    /// Notes that the layer brackets `texture` into a copy layout and back
+    /// inside this list ([`Named::bracket`]), so a submission's order
+    /// against another queue's reads of it holds ([`meet`]). The list has
+    /// named it already (its use before the copy); nothing to note if not.
+    pub(crate) fn note_bracket(&self, texture: &crate::resource::HostTexture) {
+        let key = texture as *const crate::resource::HostTexture as usize;
+        if let Some(n) = self.named.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+            n.bracket = true;
+        }
+    }
+
     pub(crate) fn layouts_for_read_copy(
         &self,
         copy: &crate::resource::HostTexture,
@@ -21284,7 +21302,7 @@ fn resolve_layouts_for_read_copy(
         return vec![(crate::barriers::WHOLE, fallback_layout)];
     }
     let [mips, slices, planes] = shape;
-    let total = (mips * slices * planes) as usize;
+    let total = mips.saturating_mul(slices).saturating_mul(planes) as usize;
     let mut all: Option<u32> = None;
     let mut each: Vec<u32> = Vec::new();
     // Seed from submitted layouts only if the first in-list entry isn't WHOLE.
@@ -21328,9 +21346,10 @@ fn resolve_layouts_for_read_copy(
                 *slot = layout;
             }
         } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+            // A count of `u32::MAX` is "all remaining" (enhanced barriers): saturate.
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         let idx = (mip + slice * mips + plane * mips * slices) as usize;
                         if let Some(slot) = each.get_mut(idx) {
                             *slot = layout;
