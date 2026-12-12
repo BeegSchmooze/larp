@@ -477,7 +477,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    rule_for_host(h, super::host_nvidia())
+    rule_for_host(h, super::host_nvidia() && shadow_pairs())
+}
+
+/// `LARP_SHADOW_PAIRS=0`: CS_ShadowRenderTiledCascadesAlphaCB keeps the wave32 form the
+/// other tiled shadow programs take on NVIDIA too, in place of lane pairs (#5601: about 2.3x
+/// the card time a dispatch, no visible difference in the scenes measured). On unless `0`.
+fn shadow_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_PAIRS").map_or(true, |v| v.trim() != "0"))
 }
 
 fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
