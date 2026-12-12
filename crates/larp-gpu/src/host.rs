@@ -17174,6 +17174,7 @@ impl Meter {
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
                 tracing::info!("{line}");
             }
+            crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::shadow::owned_copy_stats_line();
