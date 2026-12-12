@@ -1447,15 +1447,20 @@ static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
-/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
-/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
-/// single graphics queue, and off on native Windows).
+/// (`LARP_FG_MIDFRAME`: `0` disables; on by default everywhere). Native
+/// Windows presents on the graphics queue too, so the title's own picture
+/// lands behind the next frame's work there as well: RTX 4080, DLSS 2x,
+/// GPU-bound, the shown pictures' copies finished 22 ms and then 1.5-2 ms
+/// apart without it (pairs on screen, about 42 distinct pictures a second),
+/// and 10/14 ms apart with it (95th percentile 16 ms), at the same frame
+/// time. `LARP_FG_PACE_MADE=0` alone evened the `Present` calls but not
+/// the card's (7.5/17 ms).
 fn midframe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => crate::host::on_wine(),
+        _ => true,
     })
 }
 
