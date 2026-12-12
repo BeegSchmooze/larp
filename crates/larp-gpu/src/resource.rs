@@ -2154,6 +2154,22 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
     }
 
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
@@ -2465,6 +2481,8 @@ fn host_texture(
     // One placed in a heap of its own instead of committed
     // (`crate::placedrt`): that heap.
     let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
+    // Placed in a piece of a heap of `crate::texheap`'s (`title_piece`).
+    let in_heap = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
@@ -2515,6 +2533,52 @@ fn host_texture(
                 return Ok(Some(p.texture));
             }
         }
+        // In a piece of a heap that stays, where it fits one: a late read of
+        // the title's after its end finds memory (`crate::texheap::title_piece`).
+        let mut placed_desc = desc1;
+        if let Some(piece) = crate::texheap::title_piece(host, &mut placed_desc, casts) {
+            let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2 in a heap");
+            // SAFETY: as the committed creation below, in a piece of a live
+            // heap of the size and alignment the device gave for this
+            // description and these formats.
+            let made = unsafe {
+                device.CreatePlacedResource2(
+                    piece.heap(),
+                    piece.offset(),
+                    &placed_desc,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+            match (made, texture.take()) {
+                (Ok(()), Some(t)) => {
+                    if piece.attach(&t) {
+                        in_heap.set(true);
+                        return Ok(Some(t));
+                    }
+                    drop(t);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            "title textures: a texture placed in a heap could not hold its piece: committed \
+                             instead (said once)"
+                        );
+                    });
+                }
+                (made, _) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = ?made.err(),
+                            desc = ?d,
+                            "title textures: the host refused a texture placed in a heap: committed instead (said once)"
+                        );
+                    });
+                }
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2551,8 +2615,9 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
+            // (One placed in the alias pool's heap is counted with the heap,
+            // one in a piece of `crate::texheap`'s with its heaps.)
+            if !pooled.get() && !in_heap.get() {
                 // (One placed in a heap of its own: the heap is its memory,
                 // freed with it, and takes its residency priority.)
                 let own_heap = own_heap.take();
